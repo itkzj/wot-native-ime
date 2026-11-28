@@ -79,6 +79,22 @@ panel.position(screen, {left: 10, top: 40, bottom: 60});
 assert.deepEqual([panel.x, panel.y, panel.scaleX, panel.scaleY], [10, 64, 1, 1]);
 console.log('Candidate panel replay passed: 240 updates, 10 fields, 249 text writes, 1 paint, 2 transform writes at fixed geometry');
 
+const docked = {left: 195, top: 75, bottom: 83};
+const edge = {width: 200, height: 100};
+const beforeStrip = paints.length;
+for (let i = 0; i < 240; ++i) {
+    panel.showPage(labels, 8, 'py' + i, edge, docked, true);
+    assert.deepEqual([panel.x, panel.y, panel.scaleY, panel.scrollRect.width, panel.scrollRect.height], [0, 83, 1, 200, 17]);
+    assert.ok(rows.at(-1).x >= 0 && rows.at(-1).x + rows.at(-1).width <= panel.panelWidth);
+}
+const stripPaints = paints.slice(beforeStrip);
+assert.ok(stripPaints.length > 0 && stripPaints.length <= 240);
+assert.ok(stripPaints.every(([width, height]) => width === 200 && height === 17), 'only paint the visible strip');
+panel.showPage(labels, 8, 'py239', screen, caret);
+assert.equal(panel.scrollRect, null);
+assert.deepEqual(paints.at(-1), [100, 226, 201, 22]);
+console.log(`Docked candidate replay passed: 240 updates, ${stripPaints.length} strip paints, selected word visible at the lower right`);
+
 if (process.argv[2]) {
     const bridge=fs.readFileSync(path.join(__dirname,'NativeImeBridge.as'),'utf8');
     const body=bridge.split('private function platoonAnchor(')[1].split('):Rectangle {')[1].split('\n        }')[0]

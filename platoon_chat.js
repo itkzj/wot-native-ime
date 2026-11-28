@@ -11,7 +11,7 @@ function mountPlatoonIme(field, setDraft, model) {
     function write(event) { command({data: JSON.stringify(event)}); }
     function close() {
         const old = session;
-        session = ''; previous = null; suppressEnterUp = false;
+        session = ''; previous = null;
         clearInterval(timer); pageOpen=false; route=null;
         if (old) write({type:'blur', session:old});
     }
@@ -30,7 +30,8 @@ function mountPlatoonIme(field, setDraft, model) {
         const css = getComputedStyle(field);
         ruler.style.fontFamily = css.fontFamily; ruler.style.fontSize = css.fontSize;
         ruler.style.fontWeight = css.fontWeight; ruler.style.letterSpacing = css.letterSpacing;
-        ruler.textContent = field.value.slice(0, leading ? start : end);
+        const prefix = field.value.slice(0, leading ? start : end);
+        if (ruler.textContent !== prefix) ruler.textContent = prefix;
         const caret = Math.max(r.left, Math.min(r.right - 1, r.left + field.clientLeft + (parseFloat(css.paddingLeft)||0) + ruler.getBoundingClientRect().width - (field.scrollLeft||0)));
         const norm = n => Math.round(Math.min(10000,Math.max(0,n*10000)));
         const x = n => norm((viewEnv.remToPx(pos.x) + n*view.width/innerWidth)/client.width);
@@ -110,7 +111,7 @@ function mountPlatoonIme(field, setDraft, model) {
     }
     on(field,'keydown', e=>{
         if (e.key==='Enter' || e.code==='Enter' || e.code==='NumpadEnter' || e.keyCode===13)
-            suppressEnterUp=Boolean(e.isComposing || e.keyCode===229 || composing || pageOpen);
+            suppressEnterUp=Boolean((e.repeat && suppressEnterUp) || e.isComposing || e.keyCode===229 || composing || pageOpen);
     });
     on(field,'compositionstart',()=>{composing=true;close()});
     on(field,'compositionend',()=>{composing=false;sync()});

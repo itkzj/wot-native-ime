@@ -92,11 +92,30 @@ callbacks.clientResized();
 expect(!status() && snap().rev===old.rev && snap().rects[5]===Math.round(field.getBoundingClientRect().top*10000/innerHeight),'page changes preserve the reported anchor');
 const anchorRev=snap().rev;
 callbacks.clientResized();expect(snap().rev===anchorRev && !status(),'unchanged anchor does not publish again');
+const ruler=document.querySelector('body > span');
+const measured=new MutationObserver(()=>{});
+measured.observe(ruler,{childList:true,characterData:true,subtree:true});
+for (let i=0;i<64;i++) callbacks.clientResized();
+const textWrites=measured.takeRecords().length;
+measured.disconnect();
+document.body.setAttribute('data-caret-text-writes',textWrites);
 field.style.marginRight='12rem';callbacks.clientResized();expect(snap().rev>anchorRev,'geometry snapshot');publish(first,candidate);
 expect(snap().rects[5]===Math.round(field.getBoundingClientRect().top*10000/innerHeight) && field.getBoundingClientRect().top===box.top,'commit ACK keeps the stock input position');
 expect(snap().type==='ack'&&snap().ok&&field.value==='A你B'&&field.selectionDirection==='backward'&&!status(),'commit and late candidates');key('keyup');expect(sent.length===beforeConfirm,'candidate confirmation did not send');
 let n=events.length;publish(first,candidate);expect(events.length===n&&!status(),'duplicate update ignored');const follow=cmd(snap().rev,2,'A你好B',3,3);publish(follow,null);expect(field.value==='A你好B'&&snap().ok,'pending commit rebased on acknowledgement');
 const newest={rev:snap().rev,items:['当前'],composition:'',selected:0};publish(follow,newest);publish(follow,candidate);key('keydown');key('keyup');expect(sent.length===beforeConfirm,'stale candidates cannot clear current confirmation guard');publish(null,null);
+const confirmedDraft=field.value;
+for (const refocus of [false,true]) {
+    claim('bridge');
+    const page=refocus ? {private:true,items:[],composition:''} : candidate;
+    push({session:snap().session,route:'bridge',candidates:{...page,rev:snap().rev}});
+    key('keydown');
+    if (refocus) { field.blur(); field.focus(); } else claim('bridge');
+    field.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',repeat:true,bubbles:true}));
+    key('keyup');
+    expect(sent.length===beforeConfirm,'holding candidate Enter sent chat after '+(refocus?'refocus':'page close'));
+}
+key('keydown');key('keyup');expect(sent.length===beforeConfirm+1 && sent.at(-1)===confirmedDraft,'next deliberate Enter sends the confirmed draft once');
 old=snap();field.value='new draft';field.setSelectionRange(0,1);publish(cmd(old.rev,3,'wrong',1,1),null);expect(!snap().ok&&field.value==='new draft','CAS checks live draft');
 const previousRange=field.setSelectionRange;field.setSelectionRange=()=>{throw Error('unsupported range')};publish(cmd(snap().rev,4,'lost',1,2),null);expect(!snap().ok&&field.value==='new draft','failed selection setter restores draft');field.setSelectionRange=undefined;publish(cmd(snap().rev,5,'已上屏',3,3),null);expect(snap().ok&&field.value==='已上屏','end-of-field commit needs no redundant selection setter');field.setSelectionRange=previousRange;field.value='new draft';input();
 let replayId=5;
@@ -184,6 +203,9 @@ setTimeout(()=>{expect(field.value===''&&cleared===1,'stock clear acknowledgemen
 </script>`,'utf8');
   const html=execFileSync(browser,['--headless','--window-size=1920,1600','--disable-gpu','--no-first-run','--disable-background-networking',`--user-data-dir=${path.join(dir,'profile')}`,'--virtual-time-budget=1000','--dump-dom',pathToFileURL(page).href],{cwd:dir,encoding:'utf8',maxBuffer:4<<20,stdio:['ignore','pipe','ignore'],timeout:30000});
   assert.ok(html.includes('</script>PLATOON_OK')||html.includes('PLATOON_OK</body>'),html.slice(-800));
+  const textWrites=Number(html.match(/data-caret-text-writes="(\d+)"/)[1]);
+  console.log('Stable caret measurements, text mutations: '+textWrites+'/64');
+  assert.equal(textWrites,0,'unchanged caret prefix must preserve the ruler text node');
   const anchors=decodeURIComponent(html.match(/data-ime-anchors="([^"]+)"/)[1]);
   execFileSync(process.execPath,[path.join(__dirname,'test_candidate_panel.cjs'),anchors],{stdio:'inherit'});
   for (const scale of [1,2]) {

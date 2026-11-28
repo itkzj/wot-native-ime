@@ -135,7 +135,7 @@ def new_fixture():
     state = dict(__builtins__=__builtins__, View=View, BigWorld=clock, _library=native, _enabled=True,
                  _lobby=view, _platoon=None, _stock_ime_names=None, _bound_profile=None, _platoon_status=None, stock_names=lambda: frozenset([u'sogou']), _battle=None, _battle_owner=None, _gameplay_owner=None, _focus_call=None,
                  _tick_id=None, _route_epoch=0, _battle_baseline=False, _binding=None, _token=0,
-                 _candidate_display=None, _EMPTY_CANDIDATES=(-1, [], u''), _status=None,
+                 _candidate_displays={}, _EMPTY_CANDIDATES=(-1, [], u''), _status=None,
                  _status_labels={1: 'stock', 2: 'editing', 5: 'direct'}, BATTLE='battle',
                  _populate=lambda owner: None, _dispose=lambda owner: None)
     # Load production callbacks and views without importing the unavailable game modules.
@@ -148,6 +148,22 @@ def new_fixture():
 
 
 edit = (u'a', 1, 1, False, u'ab', 2, 2, False)
+
+
+def test_extension_path():
+    import os
+    import sys
+    state, native, view, clock = new_fixture()
+    path = u'C:/坦克 世界/mods/_wot_native_ime.pyd'
+    class Loader(object):
+        def load_dynamic(self, name, filename):
+            assert name == '_wot_native_ime' and isinstance(filename, str)
+            assert filename.decode('gbk') == path
+            return native
+    state.update(os=os, sys=type('Runtime', (), {'executable': sys.executable,
+                 'getfilesystemencoding': staticmethod(lambda: 'gbk')}), imp=Loader(),
+                 native_library=lambda exe, cwd: path)
+    assert state['_load_library']() is native
 
 
 def test_snapshots():
@@ -186,6 +202,49 @@ def test_snapshots():
     refresh()
     candidates(view, (-1, [], u'q'))
     assert view.pages[-1] == (0, state['_EMPTY_CANDIDATES'])
+
+
+def test_partial_candidate_delivery():
+    state, native, lobby, clock = new_fixture()
+    errors = []
+    state['_error'] = errors.append
+    field = View()
+    field.rects = (0, 0, 1, 1, 0, 0, 2, 2)
+    state.update(_platoon=type('Platoon', (), {'active': lambda self: field})(), _binding=(field, 1))
+    update = state['_update_candidates']
+    page = (0, [u'b'], u'b')
+    def unavailable(*args):
+        raise RuntimeError('view unavailable')
+    lobby.as_candidates = unavailable
+    update(field, page)
+    assert errors and field.pages == [(1, page + (False,))]
+    state['_binding'] = None
+    update(None, state['_EMPTY_CANDIDATES'])
+    assert field.pages[-1][0] == 0, 'losing focus after an overlay error left the platoon page active'
+    del lobby.as_candidates
+    state['_binding'] = (field, 2)
+    update(field, page)
+    field.as_candidates = unavailable
+    state['_binding'] = None
+    update(None, state['_EMPTY_CANDIDATES'])
+    assert lobby.pages[-1][0] == 0, 'failing to clear the model left the Flash overlay visible'
+    del field.as_candidates
+    update(None, state['_EMPTY_CANDIDATES'])
+    assert field.pages[-1][0] == 0
+
+    # The Gameface callback can synchronously move focus before the Flash delivery.
+    def leave_during_delivery(token, *args):
+        View.as_candidates(field, token, *args)
+        if token:
+            state['_route_epoch'] += 1
+            state['_binding'] = None
+            update(None, state['_EMPTY_CANDIDATES'])
+    field.as_candidates = leave_during_delivery
+    state['_binding'] = (field, 3)
+    previous = len(lobby.pages)
+    update(field, page)
+    assert len(lobby.pages) == previous and field.pages[-1][0] == 0
+    assert not state['_candidate_displays']
 
 
 def test_platoon_focus():
@@ -238,8 +297,10 @@ def test_platoon_focus():
     count = len(lobby.pages)
     update(field, state['_EMPTY_CANDIDATES'])
     assert len(lobby.pages) == count
+    group_updates = len(field.pages)
     field.rects = (2, 3, 2, 5, 11, 12, 15, 17)
     update(field, state['_EMPTY_CANDIDATES'])
+    assert len(field.pages) == group_updates, 'moving the Flash bitmap must not republish the Gameface model'
     assert lobby.pages[-1][1][-2] == [11, 12, 15, 17] and len(lobby.pages) == count + 1
     native.image = None
     update(field, page)
@@ -513,7 +574,9 @@ def test_handoff_retry():
 
 
 if __name__ == '__main__':
+    test_extension_path()
     test_snapshots()
+    test_partial_candidate_delivery()
     test_platoon_focus()
     test_routes()
     test_handoff_retry()

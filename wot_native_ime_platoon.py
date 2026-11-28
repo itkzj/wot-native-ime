@@ -29,6 +29,7 @@ class _Adapter(object):
         self.model = model
         self.session = None
         self.last_session = self.generation = self.command_id = 0
+        self.publish_pending = False
         self.reset()
 
     @property
@@ -57,12 +58,19 @@ class _Adapter(object):
             self.route, self.client_route = route, None
             self.draft = self.client
             self.candidates = self.commit = None
-            self.publish()
+        elif not self.publish_pending:
+            return
+        self.publish()
 
     def publish(self):
         state = dict(session=self.session, commit=self.commit, candidates=self.candidates, route=self.route)
-        with self.model.transaction() as model:
-            model._setString(3, json.dumps(state, separators=(',', ':')))
+        self.publish_pending = False
+        try:
+            with self.model.transaction() as model:
+                model._setString(3, json.dumps(state, separators=(',', ':')))
+        except Exception:
+            self.publish_pending = True
+            raise
         if state['commit']:
             self.stage('commit')
         if state['candidates']:
@@ -176,7 +184,7 @@ class _Adapter(object):
             page = dict(rev=self.rev, items=list(items), selected=selected, composition=composition)
             if private:
                 page['private'] = True
-        if page != self.candidates:
+        if page != self.candidates or self.publish_pending:
             self.candidates = page
             self.publish()
 

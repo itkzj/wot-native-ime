@@ -132,6 +132,26 @@ def run(pkg=None):
         msg.update(changes)
         receive({'data': json.dumps(msg)})
 
+    def retry_publication(action, *args):
+        old_state = model.state
+        def fail(index, value):
+            raise RuntimeError('model write failed')
+        model._setString = fail
+        try:
+            action(*args)
+        except RuntimeError as exc:
+            assert str(exc) == 'model write failed'
+        else:
+            raise AssertionError('expected a failed model write')
+        finally:
+            del model._setString
+        assert model.state is old_state
+        action(*args)
+        delivered = model.state
+        assert delivered is not old_state
+        action(*args)
+        assert model.state is delivered
+
     receive({'data': '{'})
     send(rects=[1] * 8)
     send(start=True)
@@ -139,14 +159,16 @@ def run(pkg=None):
     send()
     adapter = bridge.active()
     token = adapter.generation
-    adapter.set_route('bridge')
+    retry_publication(adapter.set_route, 'bridge')
+    assert model.state['route'] == 'bridge'
     assert adapter.as_snapshot() is None
     send(rev=2, rects=[2, 1, 2, 3, 1, 1, 5, 3])
     assert adapter.as_snapshot()[5:] == (2, 1, 2, 3, 1, 1, 5, 3)
     assert adapter.flashObject is adapter and len(adapter.as_snapshot()) == 13
     assert adapter.as_commit(token, u'', 0, 0, False, u'甲', 1, 1, False)
     first = model.state['commit']
-    adapter.as_candidates(token, -1, [], u'aaaa')
+    retry_publication(adapter.as_candidates, token, -1, [], u'aaaa')
+    assert model.state['candidates']['composition'] == u'aaaa'
     assert 'preedit-only' in adapter.stages and 'candidates' not in adapter.stages
     adapter.as_candidates(token, 0, [u'乙'], u'')
     assert 'candidates' in adapter.stages

@@ -239,18 +239,11 @@ class CandidateSink final : public ITfUIElementSink, public ITfKeyTraceEventSink
         if (element->QueryInterface(candidateListId, reinterpret_cast<void**>(&raw)) != S_OK || !raw) return {};
         Com<ITfCandidateListUIElement> list(raw);
         ITfDocumentMgr* owner = nullptr;
-        auto hr = list->GetDocumentMgr(&owner);
+        const auto hr = list->GetDocumentMgr(&owner);
+        const Com<ITfDocumentMgr> document(owner);
         // Some TIPs publish the page but leave its document accessor unimplemented.
-        if (hr == E_NOTIMPL && !owner && active() && s.store->composing && foreground()) {
-            hr = s.manager->GetFocus(&owner);
-            if (hr == S_OK && owner) {
-                ITfContext* top = nullptr;
-                hr = owner->GetTop(&top);
-                Com<ITfContext> context(top);
-                if (!top || !sameCom(top, s.context)) hr = E_FAIL;
-            }
-        }
-        Com<ITfDocumentMgr> document(owner);
+        if (hr == E_NOTIMPL && !owner && active() && s.store->composing)
+            return focusedDocument() && active() ? std::move(list) : nullptr;
         if (hr != S_OK || !owner || !active()) return {};
         s.document->AddRef();
         const Com<ITfDocumentMgr> expected(s.document);
@@ -685,6 +678,7 @@ bool commit(const Draft& after) {
     if (after == before) return true;
     const auto keyboard = GetKeyboardLayout(0);
     if (keyboard != s.keyboard || !sameProfile(activeProfile(keyboard), s.boundProfile)) return false;
+    if (s.imm && (!s.boundImm || ImmContext(s.window).handle != s.boundImm)) return false;
     if (!valid(after)) return false;
     if (!s.commit(s.token, before.text.c_str(), before.first, before.last, before.leading,
                   after.text.c_str(), after.first, after.last, after.leading)) return false;
@@ -885,15 +879,18 @@ DWORD handleImmCandidates(WPARAM notification, DWORD mask) {
     return mask;
 }
 
-void captureImmResult() {
+bool captureImmResult() {
     const auto attachment = s.attachment;
     const ImmContext imc(s.window);
+    if (!imc.handle || imc.handle != s.boundImm) return false;
     const auto text = immText(imc.handle, GCS_RESULTSTR);
-    if (text.empty() || s.attachment != attachment || !s.imm || !s.token) return;
+    if (s.attachment != attachment || !s.imm || !s.token) return false;
+    if (text.empty()) return true;
     auto& pending = s.pendingImm;
     if (pending.text.empty() || !(pending.before == s.base)) pending = {attachment, s.base, {}};
     const auto kept = s.base.text.size() - (s.base.last - s.base.first);
     if (kept + pending.text.size() + text.size() <= TextStore::Capacity) pending.text += text;
+    return true;
 }
 
 bool ImeGameplay();
@@ -953,7 +950,7 @@ bool handleComposition(UINT message, LPARAM flags, bool nested) {
     if (nested && !ownsImeMessage(true)) return false;
     const auto lifecycle = s.immLifecycle;
     if (s.imm && message == WM_IME_COMPOSITION && (flags & GCS_RESULTSTR) && foreground() &&
-        (!nested || s.base == s.sample.draft)) captureImmResult();
+        (!nested || s.base == s.sample.draft) && !captureImmResult()) return false;
     if (!nested && !ownsImeMessage(false)) return false;
     if (message == WM_IME_ENDCOMPOSITION ||
         (message == WM_IME_COMPOSITION && (flags & GCS_RESULTSTR) && !(flags & GCS_COMPSTR)))

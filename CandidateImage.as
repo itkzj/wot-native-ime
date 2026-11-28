@@ -19,7 +19,6 @@ package {
             var bytesExpected:int = width * height * 4;
             if (!hex.length || hex.length % 2 || hex.length > 2 * (bytesExpected + (bytesExpected >>> 8) + 64) ||
                 /[^0-9a-f]/.test(hex)) return false;
-            if (screen.bottom <= field.bottom) return false;
             var pixels:ByteArray = new ByteArray();
             var data:BitmapData;
             try {
@@ -37,6 +36,7 @@ package {
                 bitmap = new Bitmap(data);
                 movie.addChild(bitmap);
                 position(movie, screen, field);
+                // A later caret snapshot may reveal an image-only page that starts at the bottom edge.
                 return bitmap.visible;
             } catch (error:Error) {
                 if (bitmap) clear();

@@ -83,6 +83,28 @@ static void testLockTeardown() {
     }
 }
 
+static void testImmContextHandoff() {
+    auto window = CreateWindowW(L"STATIC", L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, nullptr, nullptr);
+    assert(window);
+    const auto original = ImmContext(window).handle;
+    const auto replacement = ImmCreateContext();
+    assert(original && replacement && original != replacement);
+    s.window = window;
+    s.boundImm = original;
+    s.imm = true;
+    s.token = 1;
+    imeResult = L"A";
+    assert(captureImmResult() && s.pendingImm.text == imeResult);
+    s.pendingImm = {};
+    assert(ImmAssociateContext(window, replacement) == original);
+    assert(!captureImmResult() && s.pendingImm.text.empty());
+    assert(ImmAssociateContext(window, original) == replacement);
+    assert(ImmDestroyContext(replacement));
+    DestroyWindow(window);
+    imeResult.clear();
+    s = State{};
+}
+
 static void testCandidateImage() {
     assert(!candidateImage());
     assert(candidateImageSize(2048, 256) && candidateImageSize(1024, 512));
@@ -123,6 +145,8 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--image-only") == 0) { testCandidateImage(); return 0; }
     testLockTeardown();
     if (argc == 2 && std::strcmp(argv[1], "--lock-only") == 0) return 0;
+    testImmContextHandoff();
+    if (argc == 2 && std::strcmp(argv[1], "--imm-context-only") == 0) return 0;
     testCandidateImage();
     assert(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))); // The host owns its COM apartment.
     const HKL shared = testKeyboardLayout(0);
@@ -597,6 +621,22 @@ int main(int argc, char** argv) {
     };
     SendMessageW(window, WM_IME_STARTCOMPOSITION, 0, 0);
     assert(!s.immComposing);
+    // Host takes the HIMC after capture but before the outer callback can commit.
+    const auto originalHimc = s.boundImm;
+    const auto replacement = ImmCreateContext();
+    assert(originalHimc && replacement && originalHimc != replacement);
+    s.commit = [](unsigned, const wchar_t*, int, int, int, const wchar_t*, int, int, int) {
+        assert(false && "committed after the host replaced the HIMC"); return 0;
+    };
+    {
+        Busy outer;
+        imeResult = L"X";
+        assert(SendMessageW(window, WM_IME_COMPOSITION, 0, GCS_RESULTSTR) == 0);
+        assert(s.pendingImm.text == imeResult);
+        assert(ImmAssociateContext(window, replacement) == originalHimc);
+    }
+    assert(!s.token && ImmAssociateContext(window, originalHimc) == replacement);
+    assert(ImmDestroyContext(replacement));
     DestroyWindow(window);
     CoUninitialize();
     std::puts("Battle TSF handoff and queued, sent and nested IMM routing passed");

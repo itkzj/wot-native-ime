@@ -21,14 +21,12 @@ package {
             labels = values.concat();
             preedit = composition;
             selectedIndex = selection >= 0 && selection < labels.length ? selection : -1;
-            layout(Math.max(24, screen.width - 8));
-            if (below && panelHeight + 4 > screen.height - caret.bottom) layoutStrip(screen.width);
+            layout(screen, caret, below);
             position(screen, caret, below);
         }
 
         public function position(screen:Rectangle, caret:Rectangle, below:Boolean=false):void {
-            var limit:Number = Math.max(24, screen.width - 8);
-            if (layoutLimit != limit) layout(limit);
+            if (layoutLimit != Math.max(24, screen.width - 8)) layout(screen, caret, below);
             var available:Number = below ? Math.max(0, screen.height - caret.bottom) : screen.height;
             var scale:Number = Math.min(1, screen.width / panelWidth, available / panelHeight);
             if (scaleX != scale) scaleX = scale;
@@ -44,7 +42,8 @@ package {
                 parent.setChildIndex(this, parent.numChildren - 1);
         }
 
-        private function layout(limit:Number):void {
+        private function layout(screen:Rectangle, caret:Rectangle, below:Boolean):void {
+            var limit:Number = Math.max(24, screen.width - 8);
             var resized:Boolean = layoutLimit != limit;
             var oldWidth:Number = panelWidth, oldHeight:Number = panelHeight;
             if (scrollRect) { scrollRect = null; oldWidth = NaN; resized = true; }
@@ -87,7 +86,8 @@ package {
             }
             while (numChildren > slot) removeChildAt(numChildren - 1);
             panelHeight += 3;
-            paint(oldWidth, oldHeight);
+            if (below && panelHeight + 4 > screen.height - caret.bottom) layoutStrip(screen.width);
+            else paint(oldWidth, oldHeight);
         }
 
         // Only the strip below a docked window may remain. Keep the selected word in view.

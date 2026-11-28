@@ -39,7 +39,7 @@ _status_labels = {0: 'waiting for game window', 1: 'hook ready', 2: 'TSF attache
                   3: 'IMM attached', 4: 'TSF association failed',
                   5: 'battle gameplay, IME released to game'}
 _errors = set()
-_candidate_display = None
+_candidate_displays = {}
 _EMPTY_CANDIDATES = (-1, [], u'')
 
 
@@ -72,9 +72,12 @@ def _platoon_changed():
         _switch_route()
 
 
-def _platoon_fallback(profile):
-    return _stock_ime_names is not None and profile is not None and not any(
-        name.strip().lower() in _stock_ime_names for name in profile[1])
+def _platoon_route(profile):
+    if _stock_ime_names is None or profile is None:
+        return None
+    if any(name.strip().lower() in _stock_ime_names for name in profile[1]):
+        return 'stock'
+    return 'bridge'
 
 
 def _refresh():
@@ -88,16 +91,13 @@ def _refresh():
         profile = None
         if obj and _platoon is not None and view is _platoon.active():
             profile = _library.ImeProfile()
-            fallback = _platoon_fallback(profile)
-            status = (profile, fallback)
+            route = _platoon_route(profile)
+            status = (profile, route)
             if status != _platoon_status:
                 _platoon_status = status
-                print('[WotNativeIme] platoon profile=%r route=%s' % (profile, 'bridge' if fallback else 'stock'))
-            route = None
-            if profile is not None and _stock_ime_names is not None:
-                route = 'bridge' if fallback else 'stock'
+                print('[WotNativeIme] platoon profile=%r route=%s' % (profile, route or 'pending'))
             obj.set_route(route)
-            if not fallback:
+            if route != 'bridge':
                 obj = None
         else:
             _platoon_status = None
@@ -142,43 +142,57 @@ def _commit(token, before, first, last, leading, after, new_first, new_last, new
 
 def _load_library():
     path = native_library(sys.executable, os.getcwdu())
+    if isinstance(path, unicode):
+        # Python 2's extension loader takes a narrow Windows path, defaulting to ASCII.
+        encoding = sys.getfilesystemencoding()
+        encoded = path.encode(encoding)
+        if encoded.decode(encoding) != path:
+            raise IOError('Native IME path cannot be represented in %s: %r' % (encoding, path))
+        path = encoded
     library = imp.load_dynamic('_wot_native_ime', path)
     print('[WotNativeIme] native module: %r' % path)
     return library
 
 
-def _update_candidates(view, page):
-    global _candidate_display
-    generation = _binding[1] if _binding and _binding[0] is view else 0
-    group = generation and _platoon is not None and view is _platoon.active()
-    overlay = _lobby if group else None
-    bounds = tuple(view.rects[4:]) if group else None
-    image = _library.ImeCandidateImage() if generation and (overlay or not group) and not page[1] else None
-    display = (view, generation, page, overlay, bounds, image) if generation and (page[1] or page[2] or image) else None
-    if display == _candidate_display:
+def _deliver_candidates(view, generation, page, bounds=None, image=None, private=None):
+    state = (generation, page, bounds, image, private)
+    if state == _candidate_displays.get(view):
         return
-    previous = _candidate_display
-    _candidate_display = None
+    # Record before calling out. Flash or Gameface can synchronously change focus.
+    _candidate_displays[view] = state
     try:
-        if previous and (not display or previous[0] is not view or previous[3] is not overlay):
-            previous[0].flashObject.as_candidates(0, *_EMPTY_CANDIDATES)
-            if previous[3]:
-                previous[3].flashObject.as_candidates(0, *_EMPTY_CANDIDATES)
-        if display:
-            if group:
-                view.flashObject.as_candidates(generation, page[0], page[1], page[2], bool(image))
-            target = overlay if group else view
-            if target:
-                args = [generation, page[0], page[1], page[2]]
-                if group or image:
-                    args.append(list(bounds) if group else None)
-                if image:
-                    width, height, pixels = image
-                    args.append([width, height, pixels.encode('zlib').encode('hex')])
-                target.flashObject.as_candidates(*args)
-            _candidate_display = display
+        args = [generation, page[0], page[1], page[2]]
+        if private is not None:
+            args.append(private)  # Gameface only needs to know a bitmap is present.
+        elif bounds is not None or image:
+            args.append(list(bounds) if bounds is not None else None)
+            if image:
+                width, height, pixels = image
+                args.append([width, height, pixels.encode('zlib').encode('hex')])
+        view.flashObject.as_candidates(*args)
+        if not generation and _candidate_displays.get(view) is state:
+            del _candidate_displays[view]
     except Exception:
+        if _candidate_displays.get(view) is state:
+            _candidate_displays[view] = None  # Retry this recipient, including a failed clear.
         _error('Could not update the candidate panel')
+
+
+def _update_candidates(view, page):
+    epoch = _route_epoch
+    generation = _binding[1] if _binding and _binding[0] is view else 0
+    group = view if generation and _platoon is not None and view is _platoon.active() else None
+    target = _lobby if group else view
+    image = _library.ImeCandidateImage() if generation and target and not page[1] else None
+    if not generation or not (page[1] or page[2] or image):
+        group = target = None
+    for previous in _candidate_displays.keys():  # Python 2 snapshot across callbacks.
+        if previous is not group and previous is not target and epoch == _route_epoch:
+            _deliver_candidates(previous, 0, _EMPTY_CANDIDATES)
+    if group and epoch == _route_epoch:
+        _deliver_candidates(group, generation, page, private=bool(image))
+    if target and epoch == _route_epoch:
+        _deliver_candidates(target, generation, page, tuple(group.rects[4:]) if group else None, image)
 
 
 def _tick(epoch, closing=False):
@@ -264,9 +278,8 @@ class NativeImeView(View):
             _error('Could not initialize Scaleform input bridge')
 
     def _dispose(self):
-        global _lobby, _battle, _binding, _candidate_display
-        if _candidate_display and self in (_candidate_display[0], _candidate_display[3]):
-            _candidate_display = None
+        global _lobby, _battle, _binding
+        _candidate_displays.pop(self, None)
         if _binding and _binding[0] is self:
             _binding = None
         if _lobby is self:
