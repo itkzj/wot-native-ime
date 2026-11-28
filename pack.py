@@ -7,8 +7,7 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 from patch_platoon import CHAT_PATH, patch_chat
 from wot_native_ime_paths import mods_mount
 
-# Keep the installed filename stable so upgrades replace the previous package.
-VERSION = '1.0.9beta'
+VERSION = '1.0.9'
 
 
 def write_archive(destination, entries, compression):
@@ -43,7 +42,7 @@ write_archive(mod, [('meta.xml', metadata),
                     ('res/gui/flash/NativeImeBridge.swf', read('build/NativeImeBridge.swf')),
                     ('res/' + CHAT_PATH, platoon_chat),
                     ('LICENSE', read('LICENSE'))] + scripts, ZIP_STORED)
-output = 'dist/WotNativeIme_V1.0.9beta5.zip'
+output = 'dist/WotNativeIme_V%s.zip' % VERSION
 write_archive(output, [(ROOT + 'wot.native.ime_' + VERSION + '.wotmod', mod.getvalue()),
                        (ROOT + '_wot_native_ime.pyd', read('build/_wot_native_ime.pyd')),
                        (loose_movie, read('build/ime.swf'))], ZIP_DEFLATED)
