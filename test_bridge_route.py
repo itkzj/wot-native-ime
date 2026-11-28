@@ -15,6 +15,9 @@ class View(object):
     def as_start(self, battle):
         pass
 
+    def set_route(self, route):
+        self.route = route
+
     def as_snapshot(self):
         if self.generation:
             return [self.generation, u'a', 1, 1, False, 1, 1, 1, 2, 0, 0, 10, 10]
@@ -28,6 +31,10 @@ class View(object):
 
 class Native(object):
     token = 0
+    profile = None
+
+    def ImeProfile(self):
+        return ('tsf', (self.profile,)) if self.profile else None
 
     def ImeSnapshot(self, token, *args):
         self.token = token
@@ -81,6 +88,9 @@ class Native(object):
     def ImeCandidates(self):
         return (-1, [], u'')
 
+    def ImeCandidateImage(self):
+        return getattr(self, 'image', None)
+
     def ImeClear(self):
         self.token = 0
 
@@ -123,7 +133,7 @@ class Clock(object):
 def new_fixture():
     view, native, clock = View(), Native(), Clock()
     state = dict(__builtins__=__builtins__, View=View, BigWorld=clock, _library=native, _enabled=True,
-                 _lobby=view, _battle=None, _battle_owner=None, _gameplay_owner=None, _focus_call=None,
+                 _lobby=view, _platoon=None, _stock_ime_names=None, _bound_profile=None, _platoon_status=None, stock_names=lambda: frozenset([u'sogou']), _battle=None, _battle_owner=None, _gameplay_owner=None, _focus_call=None,
                  _tick_id=None, _route_epoch=0, _battle_baseline=False, _binding=None, _token=0,
                  _candidate_display=None, _EMPTY_CANDIDATES=(-1, [], u''), _status=None,
                  _status_labels={1: 'stock', 2: 'editing', 5: 'direct'}, BATTLE='battle',
@@ -167,6 +177,82 @@ def test_snapshots():
     candidates(view, page)
     candidates(view, page)
     assert view.pages == [(1, page), (0, state['_EMPTY_CANDIDATES']), (2, page), (3, page)]
+    native.image = (1, 1, '\xff\x12\x34\x56')
+    candidates(view, (-1, [], u'q'))
+    gen, args = view.pages[-1]
+    assert gen == 3 and args[-2] is None and args[-1][:2] == [1, 1]
+    assert args[-1][2].decode('hex').decode('zlib') == native.image[2]
+    view.generation = 0
+    refresh()
+    candidates(view, (-1, [], u'q'))
+    assert view.pages[-1] == (0, state['_EMPTY_CANDIDATES'])
+
+
+def test_platoon_focus():
+    state, native, lobby, clock = new_fixture()
+    lobby.generation = 1
+    state['_refresh']()
+    old = native.token
+    field = View()
+    field.rects = (2, 3, 2, 5, 1, 2, 5, 7)
+    field.generation = 1
+    class Platoon(object):
+        current = field
+        def active(self):
+            return self.current
+    platoon = state['_platoon'] = Platoon()
+    native.profile = 'sogou'
+    state['_platoon_changed']()
+    assert field.route == 'stock' and native.token == 0 and state['_binding'] is None, 'registered IME owns stock input and placement'
+    assert not state['_commit'](old, *edit)
+    native.profile = 'another-unsupported-profile'
+    state['_lobby'] = None  # First use: no Flash input or earlier successful commit.
+    state['_platoon_changed']()
+    assert state['_binding'] == (field, 1), 'unregistered Chinese IME must attach on first platoon focus'
+    first_profile_token = native.token
+    native.profile = 'second-unregistered-profile'
+    assert not state['_commit'](first_profile_token, *edit), 'old IME result survived an empty-field profile switch'
+    state['_refresh']()
+    assert native.token != first_profile_token and state['_commit'](native.token, *edit)
+    native.profile = 'sogou'
+    assert not state['_commit'](native.token, *edit)
+    state['_refresh']()
+    assert native.token == 0
+    native.profile = 'microsoft-pinyin'
+    state['_refresh']()
+    assert state['_binding'] == (field, 1), 'Microsoft Pinyin must attach without a Flash field'
+    state['_lobby'] = lobby
+    group_token = native.token
+    assert group_token != old and state['_binding'] == (field, 1)
+    assert not state['_commit'](old, *edit) and state['_commit'](group_token, *edit)
+    update = state['_update_candidates']
+    page = (0, [u'b'], u'b')
+    pixels = '\xff\x32\x65\x98' * 2
+    native.image = (2, 1, pixels)
+    update(field, page)
+    assert lobby.pages[-1] == (1, page + ([1, 2, 5, 7],)) and field.pages[-1] == (1, page + (False,))
+    update(field, state['_EMPTY_CANDIDATES'])
+    generation, args = lobby.pages[-1]
+    assert generation == 1 and args[-2] == [1, 2, 5, 7] and args[-1][:2] == [2, 1]
+    assert args[-1][-1].decode('hex').decode('zlib') == pixels and field.pages[-1][1][-1] is True
+    count = len(lobby.pages)
+    update(field, state['_EMPTY_CANDIDATES'])
+    assert len(lobby.pages) == count
+    field.rects = (2, 3, 2, 5, 11, 12, 15, 17)
+    update(field, state['_EMPTY_CANDIDATES'])
+    assert lobby.pages[-1][1][-2] == [11, 12, 15, 17] and len(lobby.pages) == count + 1
+    native.image = None
+    update(field, page)
+    assert lobby.pages[-1][1] == page + ([11, 12, 15, 17],)
+    platoon.current = None
+    state['_platoon_changed']()
+    assert field.pages[-1] == (0, state['_EMPTY_CANDIDATES']) and state['_binding'] == (lobby, 1)
+    assert not state['_commit'](group_token, *edit)
+    state['_on_populate'](BattleChat())
+    epoch = state['_route_epoch']
+    platoon.current = field
+    state['_platoon_changed']()
+    assert state['_active']() is None and state['_route_epoch'] == epoch and clock.pending is None
 
 
 def test_routes():
@@ -428,6 +514,7 @@ def test_handoff_retry():
 
 if __name__ == '__main__':
     test_snapshots()
+    test_platoon_focus()
     test_routes()
     test_handoff_retry()
     print('Battle baseline, deferred handoff, stale events and candidate generations passed')

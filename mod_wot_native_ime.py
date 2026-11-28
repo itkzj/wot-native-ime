@@ -18,16 +18,20 @@ from skeletons.gui.app_loader import IAppLoader
 from skeletons.gui.impl import IGuiLoader
 
 from gui.mods.wot_native_ime_paths import native_library
+from gui.mods.wot_native_ime_registry import stock_names
 
 LOBBY = 'WotNativeImeLobby'
 BATTLE = 'WotNativeImeBattle'
 _lobby = _battle = _battle_owner = None
-_library = None
+_library = _platoon = None
 _tick_id = None
 _route_epoch = 0
 _gameplay_owner = _focus_call = None
 _battle_baseline = False
 _binding = None
+_stock_ime_names = None
+_bound_profile = None
+_platoon_status = None
 _token = 0
 _enabled = _listening = False
 _status = None
@@ -55,17 +59,48 @@ def _text(value):
 
 
 def _active():
-    return _battle if _battle_owner is not None else _lobby
+    if _battle_owner is not None:
+        return _battle
+    return (_platoon.active() if _platoon is not None else None) or _lobby
+
+
+def _platoon_changed():
+    global _stock_ime_names
+    if _enabled and _battle_owner is None:
+        if _stock_ime_names is None and _platoon is not None and _platoon.active() is not None:
+            _stock_ime_names = stock_names()
+        _switch_route()
+
+
+def _platoon_fallback(profile):
+    return _stock_ime_names is not None and profile is not None and not any(
+        name.strip().lower() in _stock_ime_names for name in profile[1])
 
 
 def _refresh():
-    global _binding, _token
+    global _binding, _token, _bound_profile, _platoon_status
     epoch = _route_epoch
     try:
         view = _active()
         obj = view.flashObject if _enabled and view is not None else None
         if obj and _battle_owner is not None and (_gameplay_owner is _battle_owner or not _battle_owner.isFocused()):
             obj = None
+        profile = None
+        if obj and _platoon is not None and view is _platoon.active():
+            profile = _library.ImeProfile()
+            fallback = _platoon_fallback(profile)
+            status = (profile, fallback)
+            if status != _platoon_status:
+                _platoon_status = status
+                print('[WotNativeIme] platoon profile=%r route=%s' % (profile, 'bridge' if fallback else 'stock'))
+            route = None
+            if profile is not None and _stock_ime_names is not None:
+                route = 'bridge' if fallback else 'stock'
+            obj.set_route(route)
+            if not fallback:
+                obj = None
+        else:
+            _platoon_status = None
         snapshot = obj.as_snapshot() if obj else None
         if epoch != _route_epoch:
             return  # Flash can synchronously change the route while sampling.
@@ -77,7 +112,8 @@ def _refresh():
             first, last = map(int, snapshot[2:4])
             rects = tuple(map(int, snapshot[5:]))
             if generation > 0 and 0 <= first <= last <= len(text):
-                if _binding != (view, generation):
+                if _binding != (view, generation) or profile != _bound_profile:
+                    _bound_profile = profile
                     _token = _token % 4294967295 + 1
                     _binding = (view, generation)
                 _library.ImeSnapshot(_token, text, first, last, int(bool(snapshot[4])), rects)
@@ -95,6 +131,8 @@ def _commit(token, before, first, last, leading, after, new_first, new_last, new
     if not _enabled or not _binding or view is None or _binding[0] is not view or token != _token:
         return 0
     try:
+        if _platoon is not None and view is _platoon.active() and _library.ImeProfile() != _bound_profile:
+            return 0
         return int(bool(view.flashObject.as_commit(_binding[1], _text(before), first, last, bool(leading),
                                                     _text(after), new_first, new_last, bool(new_leading))))
     except Exception:
@@ -112,16 +150,32 @@ def _load_library():
 def _update_candidates(view, page):
     global _candidate_display
     generation = _binding[1] if _binding and _binding[0] is view else 0
-    display = (view, generation, page) if generation and (page[1] or page[2]) else None
+    group = generation and _platoon is not None and view is _platoon.active()
+    overlay = _lobby if group else None
+    bounds = tuple(view.rects[4:]) if group else None
+    image = _library.ImeCandidateImage() if generation and (overlay or not group) and not page[1] else None
+    display = (view, generation, page, overlay, bounds, image) if generation and (page[1] or page[2] or image) else None
     if display == _candidate_display:
         return
     previous = _candidate_display
     _candidate_display = None
     try:
-        if previous and (not display or previous[0] is not view):
+        if previous and (not display or previous[0] is not view or previous[3] is not overlay):
             previous[0].flashObject.as_candidates(0, *_EMPTY_CANDIDATES)
+            if previous[3]:
+                previous[3].flashObject.as_candidates(0, *_EMPTY_CANDIDATES)
         if display:
-            view.flashObject.as_candidates(generation, *page)
+            if group:
+                view.flashObject.as_candidates(generation, page[0], page[1], page[2], bool(image))
+            target = overlay if group else view
+            if target:
+                args = [generation, page[0], page[1], page[2]]
+                if group or image:
+                    args.append(list(bounds) if group else None)
+                if image:
+                    width, height, pixels = image
+                    args.append([width, height, pixels.encode('zlib').encode('hex')])
+                target.flashObject.as_candidates(*args)
             _candidate_display = display
     except Exception:
         _error('Could not update the candidate panel')
@@ -211,7 +265,7 @@ class NativeImeView(View):
 
     def _dispose(self):
         global _lobby, _battle, _binding, _candidate_display
-        if _candidate_display and _candidate_display[0] is self:
+        if _candidate_display and self in (_candidate_display[0], _candidate_display[3]):
             _candidate_display = None
         if _binding and _binding[0] is self:
             _binding = None
@@ -402,7 +456,7 @@ def _on_dispose(view):
 
 
 def init():
-    global _library, _enabled, _listening
+    global _library, _enabled, _listening, _platoon
     try:
         _library = _load_library()
         factory = dependency.instance(IGuiLoader).entitiesFactory
@@ -417,14 +471,23 @@ def init():
         for name, original, hook in _focus_hooks:
             setattr(BattleMessengerView, name, hook)
         _enabled = True
-        print('[WotNativeIme] V1.0.8 mod loaded')
+        try:
+            from gui.mods import wot_native_ime_platoon
+            wot_native_ime_platoon.install(_platoon_changed)
+            _platoon = wot_native_ime_platoon
+        except Exception:
+            _error('Could not register platoon chat input')
+        print('[WotNativeIme] V1.0.9beta mod loaded')
     except Exception:
         _error('Could not register native IME')
 
 
 def fini():
-    global _enabled, _listening, _binding
+    global _enabled, _listening, _binding, _platoon
     _enabled = False
+    if _platoon is not None:
+        _platoon.uninstall()
+        _platoon = None
     _cancel_route()
     if _battle_owner is not None:
         _end_battle()

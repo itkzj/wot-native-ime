@@ -14,8 +14,10 @@ python=../tools/python27/python.exe
 cxx=${CXX:-'/d/Protable Files/mingw64/bin/g++.exe'}
 "$cxx" -std=c++17 -Wall -Wextra -Werror -O2 -static -shared NativeIme.cpp \
     -DMS_WIN64 -isystem ../tools/python27/include -L../tools/python27/libs \
-    -o build/_wot_native_ime.pyd -lpython27 -lole32 -loleaut32 -luuid -lcomctl32 -limm32
+    -o build/_wot_native_ime.pyd -lpython27 -lole32 -loleaut32 -luuid -lcomctl32 -limm32 -lgdi32
 "$python" -B -S test_mod_paths.py
+"$python" -B -S test_ime_registry.py "$1"
+"$python" -B -S test_platoon_bridge.py "$(dirname -- "$1")/scripts.pkg"
 "$python" -B -S test_bridge_route.py
 "$python" -B -S test_client_chat_close.py "$(dirname -- "$1")/scripts.pkg"
 "$python" -S test_native_module.py
@@ -23,7 +25,7 @@ cxx=${CXX:-'/d/Protable Files/mingw64/bin/g++.exe'}
     -o build/test_text_store.exe -lole32 -loleaut32 -luuid -limm32
 ./build/test_text_store.exe
 "$cxx" -std=c++17 -Wall -Wextra -Werror -O2 -static -DTEST_IME_ROUTING test_ime_routing.cpp \
-    -o build/test_ime_routing.exe -lole32 -loleaut32 -luuid -lcomctl32 -limm32
+    -o build/test_ime_routing.exe -lole32 -loleaut32 -luuid -lcomctl32 -limm32 -lgdi32
 ./build/test_ime_routing.exe
 "$flex/compc" -source-path=extern -include-classes net.wg.infrastructure.base.AbstractView IME_fla.MainTimeline \
     -target-player=32.0 -output=build/extern.swc

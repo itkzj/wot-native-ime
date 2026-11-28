@@ -9,14 +9,15 @@ class TextField {
     constructor() { fields++; }
     get text() { return this.caption; }
     set text(value) { this.caption = value; writes++; }
+    get textHeight() { return 17; }
     get width() { return this.wordWrap ? this.wrapWidth : this.text.length * 8 + 4; }
     set width(value) { this.wrapWidth = value; }
     get height() { return this.wordWrap ? 36 : 18; }
 }
 const panel = {
-    TextField, TextFieldAutoSize: {LEFT: 'left'},
+    scrollRect: null, Rectangle: class { constructor(x,y,width,height) { Object.assign(this,{x,y,width,height}); } }, TextField, TextFieldAutoSize: {LEFT: 'left'},
     CandidateSkin: {format: () => ({}), rowHeight: h => Math.max(22, h), paint: (_, ...args) => paints.push(args)},
-    graphics: {beginFill() {}, drawRect() {}, endFill() {}},
+    graphics: {lineStyle() {}, beginFill() {}, drawRect() {}, endFill() {}},
     labels: null, preedit: '', selectedIndex: -1, layoutLimit: NaN, panelWidth: NaN, panelHeight: NaN,
     separatorY: NaN, highlightHeight: NaN, highlightY: NaN, x: 0, y: 0, scaleX: 1, scaleY: 1,
     get numChildren() { return rows.length; }, getChildAt: i => rows[i],
@@ -35,7 +36,7 @@ for (const key of ['x', 'y', 'scaleX', 'scaleY']) {
         get() { return value; }, set(next) { value = next; transformWrites++; },
     });
 }
-for (const method of ['layout', 'paint', 'position', 'showPage']) {
+for (const method of ['layout', 'layoutStrip', 'paint', 'position', 'showPage']) {
     const signature = `function ${method}(`;
     const start = source.indexOf(signature);
     assert.notEqual(start, -1, `Missing production method ${method}`);
@@ -77,3 +78,35 @@ assert.ok(panel.scaleX < 1 && panel.scaleX === panel.scaleY);
 panel.position(screen, {left: 10, top: 40, bottom: 60});
 assert.deepEqual([panel.x, panel.y, panel.scaleX, panel.scaleY], [10, 64, 1, 1]);
 console.log('Candidate panel replay passed: 240 updates, 10 fields, 249 text writes, 1 paint, 2 transform writes at fixed geometry');
+
+if (process.argv[2]) {
+    const bridge=fs.readFileSync(path.join(__dirname,'NativeImeBridge.as'),'utf8');
+    const body=bridge.split('private function platoonAnchor(')[1].split('):Rectangle {')[1].split('\n        }')[0]
+        .replace('for each (var n:* in bounds)','for (const n of bounds)').replace('n is Number',"typeof n === 'number'");
+    const anchor=new Function('screen','bounds','Rectangle','battle','bridgeDetached',body);
+    const seen=new Set();
+    for (const {r,screen,position,scale,winBottom,room} of JSON.parse(process.argv[2])) {
+        const viewport={width:screen.width/scale,height:screen.height/scale};
+        const field=anchor(viewport,r,class { constructor(x,y,w,h){Object.assign(this,{left:x,top:y,right:x+w,bottom:y+h})} },false,false);
+        assert.ok(Math.abs(field.bottom*scale-position[3])<0.3);
+        for (const items of [[],['词一','词二'],Array(9).fill('候选'),Array(16).fill('候选内容很长'.repeat(6))]) {
+            const selected=items.length-1;
+            panel.showPage(items,selected,'qqqq',viewport,field,true);
+            assert.ok(panel.y>=field.bottom-1e-8 && panel.y+panel.panelHeight*panel.scaleY<=viewport.height+1e-8);
+            assert.equal(rows.length,items.length+1);
+            assert.ok(panel.x>=0 && panel.x+panel.panelWidth*panel.scaleX<=viewport.width+1e-8);
+            if (room) {
+                assert.ok(!panel.scrollRect && panel.scaleY===1 && rows.at(-1).y+rows.at(-1).height<=panel.panelHeight);
+                assert.ok((panel.y+panel.panelHeight)*scale>winBottom, 'full page crosses clipped chat boundary');
+            } else {
+                assert.ok(panel.scrollRect && rows.at(-1).x>=0 && rows.at(-1).x<panel.panelWidth);
+                assert.ok(14*panel.scaleY>=13.8,'compact candidate remains at a readable size');
+            }
+            const key=scale+'x '+(room?'floating':'docked');
+            if (!seen.has(key) && items.length===9) {
+                console.log(key+': fieldBottom='+position[3]+', available='+(screen.height-position[3])+', font='+(14*scale*panel.scaleY).toFixed(2)+'px, page='+ (panel.panelHeight*scale*panel.scaleY).toFixed(2)+'px');
+                seen.add(key);
+            }
+        }
+    }
+}

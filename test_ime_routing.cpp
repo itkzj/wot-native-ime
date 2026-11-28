@@ -16,10 +16,33 @@ static LONG WINAPI readTestComposition(HIMC, DWORD kind, void* out, DWORD size) 
     return bytes;
 }
 static HKL WINAPI testKeyboardLayout(DWORD) { return reinterpret_cast<HKL>(0xe0010804ULL); }
-static BOOL WINAPI testIsIme(HKL) { return TRUE; }
+static BOOL WINAPI testIsIme(HKL layout) { return layout == testKeyboardLayout(0); }
+static unsigned immNameReads = 0;
+static UINT WINAPI testDescription(HKL hkl, wchar_t* text, UINT count) {
+    assert(testIsIme(hkl));
+    ++immNameReads;
+    const wchar_t* name = L"Legacy IME";
+    return text ? lstrlenW(lstrcpynW(text, name, count)) : lstrlenW(name);
+}
+static UINT WINAPI testFileName(HKL hkl, wchar_t* text, UINT count) {
+    assert(testIsIme(hkl));
+    ++immNameReads;
+    const wchar_t* name = L"C:\\Windows\\IMSC14.IME";
+    return text ? lstrlenW(lstrcpynW(text, name, count)) : lstrlenW(name);
+}
+#define ImmGetDescriptionW testDescription
+#define ImmGetIMEFileNameW testFileName
 #undef NOMINMAX
 #define GetKeyboardLayout testKeyboardLayout
 #define ImmIsIME testIsIme
+static bool candidateReadable = false;
+static DWORD WINAPI readTestCandidate(HIMC, DWORD index, LPCANDIDATELIST out, DWORD size) {
+    DWORD page[] = {32, 0, 1, 0, 0, 1, 28, 0x4f60};
+    if (!candidateReadable || index != 0) return 0;
+    if (out && size >= sizeof page) std::memcpy(out, page, sizeof page);
+    return sizeof page;
+}
+#define ImmGetCandidateListW readTestCandidate
 #define ImmGetCompositionStringW readTestComposition
 // Reassert focus after the real SetFocus(nullptr) and before the production GetFocus readback.
 static std::function<void()> afterClear;
@@ -27,14 +50,112 @@ static std::function<void()> afterClear;
 #include "NativeIme.cpp"
 #undef ImmGetCompositionStringW
 
-int main() {
+#include "test_sink_alias.h"
+
+static void testLockTeardown() {
+    using Transition = State::Transition;
+    for (const auto transition : {Transition::Detach, Transition::Stop, Transition::Gameplay}) {
+        SinkAlias sink;
+        Com<TextStore> store(new TextStore(nullptr, {}));
+        s.thread = GetCurrentThreadId();
+        s.store = store.get();
+        s.store->AddRef();
+        s.token = 1;
+        assert(store->AdviseSink(__uuidof(ITextStoreACPSink), &sink, 0) == S_OK);
+        sink.onGrant = [&] {
+            HRESULT queued = E_FAIL;
+            assert(store->RequestLock(TS_LF_READWRITE, &queued) == S_OK && queued == TS_S_ASYNC);
+            if (transition == Transition::Detach) wndProc(nullptr, WM_KILLFOCUS, 0, 0, 0, 0);
+            else if (transition == Transition::Stop) ImeStop();
+            else assert(!ImeGameplay());
+            assert(s.store == store.get()); // The provider is still executing under the grant.
+            assert(store->RequestLock(TS_LF_READ, &queued) == TS_E_NOSERVICE && queued == TS_E_NOSERVICE);
+        };
+        HRESULT granted = E_FAIL;
+        assert(store->RequestLock(TS_LF_READWRITE, &granted) == S_OK && granted == S_OK);
+        assert(sink.grants == 1 && s.store == store.get());
+        MSG message{};
+        getMessage(HC_ACTION, PM_REMOVE, reinterpret_cast<LPARAM>(&message));
+        assert(!s.store && !s.token && s.gameplayActive == (transition == Transition::Gameplay));
+        assert(store->RequestLock(TS_LF_READWRITE, &granted) == TS_E_NOSERVICE && granted == TS_E_NOSERVICE);
+        assert(store->UnadviseSink(&sink) == S_OK && sink.refs == 1);
+        s = State{};
+    }
+}
+
+static void testCandidateImage() {
+    assert(!candidateImage());
+    assert(candidateImageSize(2048, 256) && candidateImageSize(1024, 512));
+    assert(!candidateImageSize(0, 1) && !candidateImageSize(2049, 1) &&
+           !candidateImageSize(1, 513) && !candidateImageSize(1025, 512));
+    WNDCLASSW cls{};
+    cls.lpszClassName = L"SoWB_Comp";
+    cls.lpfnWndProc = [](HWND window, UINT msg, WPARAM w, LPARAM l) -> LRESULT {
+        if (msg == WM_PAINT || msg == WM_PRINT || msg == WM_PRINTCLIENT) {
+            PAINTSTRUCT paint{};
+            auto dc = msg == WM_PAINT ? BeginPaint(window, &paint) : reinterpret_cast<HDC>(w);
+            SetPixelV(dc, 0, 0, RGB(1, 2, 3));
+            SetPixelV(dc, 0, 1, RGB(4, 5, 6));
+            if (msg == WM_PAINT) EndPaint(window, &paint);
+            return 0;
+        }
+        return DefWindowProcW(window, msg, w, l);
+    };
+    assert(RegisterClassW(&cls));
+    auto popup = [&] { return CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, cls.lpszClassName, L"",
+                        WS_POPUP, 0, 0, 1, 2, nullptr, nullptr, nullptr, nullptr); };
+    auto first = popup(), second = popup();
+    assert(first && second && !sogouCandidatePopup());
+    ShowWindow(first, SW_SHOWNOACTIVATE);
+    UpdateWindow(first);
+    assert(sogouCandidatePopup() == first && !candidateImage());
+    auto frame = printCandidatePopup(first, 1, 2);
+    assert((frame.argb == std::vector<unsigned char>{255,1,2,3,255,4,5,6}));
+    ShowWindow(second, SW_SHOWNOACTIVATE);
+    assert(!sogouCandidatePopup());
+    DestroyWindow(first);
+    DestroyWindow(second);
+    assert(!sogouCandidatePopup() && UnregisterClassW(cls.lpszClassName, nullptr));
+}
+
+int main(int argc, char** argv) {
     _set_error_mode(_OUT_TO_STDERR);
+    if (argc == 2 && std::strcmp(argv[1], "--image-only") == 0) { testCandidateImage(); return 0; }
+    testLockTeardown();
+    if (argc == 2 && std::strcmp(argv[1], "--lock-only") == 0) return 0;
+    testCandidateImage();
     assert(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))); // The host owns its COM apartment.
+    const HKL shared = testKeyboardLayout(0);
+    TF_INPUTPROCESSORPROFILE profile{};
+    profile.dwProfileType = TF_PROFILETYPE_KEYBOARDLAYOUT;
+    profile.langid = 0x0804;
+    profile.hkl = shared;
+    const std::vector<std::wstring> legacy{L"Legacy IME", L"IMSC14.IME"};
+    const auto ordinary = reinterpret_cast<HKL>(0x08040804);
+    assert(*namesForProfile(resolveProfile(profile, shared)) == legacy);
+    assert(*namesForProfile(activeProfile(shared)) == legacy && immNameReads == 4); // No profile manager.
+    assert(!namesForProfile(resolveProfile(profile, ordinary)));
+    profile.dwProfileType = TF_PROFILETYPE_INPUTPROCESSOR;
+    profile.hkl = nullptr;
+    profile.hklSubstitute = shared;
+    profile.clsid.Data1 = 1;
+    profile.guidProfile.Data1 = 2;
+    assert(namesForProfile(resolveProfile(profile, shared))->empty() && immNameReads == 4);
+    assert(!resolveProfile(profile, reinterpret_cast<HKL>(0x04090409)).dwProfileType);
+    profile.langid = 0x0411;
+    assert(*namesForProfile(resolveProfile(profile, shared)) == legacy);
+    profile.langid = 0x0804;
+    profile.hklSubstitute = ordinary;
+    assert(resolveProfile(profile, shared).dwProfileType == TF_PROFILETYPE_KEYBOARDLAYOUT);
+    profile.hklSubstitute = shared;
+
     constexpr LRESULT stock = 71;
     static LPARAM hostImeFlags;
+    static std::vector<WPARAM> hostCandidateEvents;
     WNDCLASSW cls{};
     cls.lpszClassName = L"WotImeRouteTest";
     cls.lpfnWndProc = [](HWND window, UINT message, WPARAM w, LPARAM l) -> LRESULT {
+        if (message == WM_IME_NOTIFY) hostCandidateEvents.push_back(w);
         if (message == WM_IME_NOTIFY || message == WM_IME_SETCONTEXT) hostImeFlags = l;
         if (message == WM_IME_CHAR || message == WM_KEYDOWN || message == WM_KEYUP || message == WM_IME_COMPOSITION ||
             message == WM_IME_NOTIFY || message == WM_IME_SETCONTEXT) return stock;
@@ -48,6 +169,33 @@ int main() {
     assert(ImeStart([] {}, [](unsigned, const wchar_t*, int, int, int, const wchar_t*, int, int, int) { return 0; }));
     ImeTick();
     assert(ImeStatus() == 1);
+    s.sample.token = 1;
+    syncAttachment(shared, profile);
+    const auto firstAttachment = s.attachment;
+    assert(ImeStatus() == 2);
+    syncAttachment(shared, profile);
+    assert(s.attachment == firstAttachment);
+    ++profile.guidProfile.Data1;
+    const auto callback = s.commit;
+    s.commit = [](unsigned, const wchar_t*, int, int, int, const wchar_t*, int, int, int) {
+        assert(false && "old TIP committed after a profile change"); return 0;
+    };
+    assert(!commit(Draft{L"stale", 5, 5, false})); // The synthetic bound TIP is not the OS active profile.
+    s.commit = callback;
+    syncAttachment(shared, profile);
+    assert(ImeStatus() == 2 && s.attachment != firstAttachment);
+    detach();
+    const auto originalImm = ImmAssociateContext(window, nullptr);
+    assert(originalImm && !ImmContext(window).handle);
+    for (bool hostTakesOver : {false, true}) {
+        Busy busy;
+        s.sample.token = 1;
+        syncAttachment(shared, resolveProfile({}, shared));
+        assert(ImeStatus() == 3 && s.ownedImm && ImmContext(window).handle == s.ownedImm);
+        if (hostTakesOver) assert(ImmAssociateContext(window, originalImm) == s.ownedImm);
+        detach();
+        assert(!s.ownedImm && ImmContext(window).handle == (hostTakesOver ? originalImm : nullptr));
+    }
     // A game window can have an IME association while keyboard focus is on
     // a different TSF document for gameplay. Restore both independently.
     ITfDocumentMgr *windowDoc = nullptr, *gameplay = nullptr, *prior = nullptr;
@@ -74,6 +222,7 @@ int main() {
     {
         Busy nestedCallback;
         assert(!ImeGameplay());
+        assert(!ImeStart(s.refresh, s.commit)); // A rejected nested start must leave teardown queued.
         assert(SUCCEEDED(host->SetFocus(windowDoc))); // Host handoff before the deferred detach.
     }
     assert(ImeStatus() == 5 && !s.hook && !s.manager);
@@ -328,10 +477,29 @@ int main() {
     s.imm = true;
     assert(SendMessageW(window, WM_IME_SETCONTEXT, TRUE, ISC_SHOWUIALL) == stock);
     assert(static_cast<DWORD>(hostImeFlags) == (ISC_SHOWUIALL & ~ISC_SHOWUICOMPOSITIONWINDOW));
+    s.boundImm = ImmContext(window).handle;
+    assert(s.boundImm);
     s.immListMask = 1;
     assert(SendMessageW(window, WM_IME_NOTIFY, IMN_CLOSECANDIDATE, 1) == 0);
     s.immListMask = 1;
     assert(SendMessageW(window, WM_IME_NOTIFY, IMN_CLOSECANDIDATE, 3) == stock && hostImeFlags == 2);
+    candidateReadable = false;
+    hostCandidateEvents.clear();
+    assert(SendMessageW(window, WM_IME_NOTIFY, IMN_OPENCANDIDATE, 1) == stock);
+    candidateReadable = true;
+    assert(SendMessageW(window, WM_IME_NOTIFY, IMN_CHANGECANDIDATE, 1) == stock);
+    assert(SendMessageW(window, WM_IME_NOTIFY, IMN_CLOSECANDIDATE, 1) == stock);
+    assert((hostCandidateEvents == std::vector<WPARAM>{IMN_OPENCANDIDATE, IMN_CHANGECANDIDATE, IMN_CLOSECANDIDATE}));
+    hostCandidateEvents.clear();
+    assert(!s.immComposing);
+    assert(SendMessageW(window, WM_IME_NOTIFY, IMN_OPENCANDIDATE, 1) == 0);
+    sampleCandidateUI();
+    assert(s.candidates.labels == std::vector<std::wstring>{L"\u4f60"});
+    candidateReadable = false;
+    assert(SendMessageW(window, WM_IME_NOTIFY, IMN_CHANGECANDIDATE, 1) == stock);
+    assert(SendMessageW(window, WM_IME_NOTIFY, IMN_CLOSECANDIDATE, 1) == stock);
+    assert((hostCandidateEvents == std::vector<WPARAM>{IMN_OPENCANDIDATE, IMN_CHANGECANDIDATE, IMN_CLOSECANDIDATE}));
+    s.immComposing = false;
     s.imm = false;
     MSG owned{window, WM_IME_CHAR, 'x', 0, 0, {0, 0}};
     getMessage(HC_ACTION, PM_REMOVE, reinterpret_cast<LPARAM>(&owned));
@@ -341,6 +509,8 @@ int main() {
     s.imm = true;
     s.base = s.sample.draft = Draft{L"abc", 1, 2, true};
     s.keyboard = GetKeyboardLayout(0);
+    s.boundProfile = activeProfile(s.keyboard);
+    s.boundImm = ImmContext(window).handle;
     assert(ImmContext(window).handle);
     s.commit = [](unsigned token, const wchar_t* before, int first, int last, int leading,
                   const wchar_t* after, int caret, int end, int reversed) {

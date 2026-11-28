@@ -19,7 +19,7 @@ function replay(scale, battle, lineTop = 718, hostBottom = 504) {
     const domain = {hasDefinition:()=>false};
     field.root = {loaderInfo:{applicationDomain:domain}};
     const list_mc = {getBounds:()=>({left:list_mc.x, top:list_mc.y, width:334, height:125})};
-    const env = {stage, list_mc, loaderInfo:{applicationDomain:domain}, TextFieldType:{INPUT:'input'},
+    const env = {stage, list_mc, placeAtField:()=>-1, focusedInput:()=>field, loaderInfo:{applicationDomain:domain}, TextFieldType:{INPUT:'input'},
         reportedCorrection:true, candListHeight:125, stageToList:(x,y)=>({x,y}),
         includesCaret:(b,x,y)=>x>=b.left && x<=b.right && y>=b.top && y<=b.bottom,
         stock(x,bottom,reading,top,w,h) {

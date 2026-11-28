@@ -17,23 +17,25 @@ package {
             tabEnabled = tabChildren = false;
         }
 
-        public function showPage(values:Array, selection:int, composition:String, screen:Rectangle, caret:Rectangle):void {
+        public function showPage(values:Array, selection:int, composition:String, screen:Rectangle, caret:Rectangle, below:Boolean=false):void {
             labels = values.concat();
             preedit = composition;
             selectedIndex = selection >= 0 && selection < labels.length ? selection : -1;
             layout(Math.max(24, screen.width - 8));
-            position(screen, caret);
+            if (below && panelHeight + 4 > screen.height - caret.bottom) layoutStrip(screen.width);
+            position(screen, caret, below);
         }
 
-        public function position(screen:Rectangle, caret:Rectangle):void {
+        public function position(screen:Rectangle, caret:Rectangle, below:Boolean=false):void {
             var limit:Number = Math.max(24, screen.width - 8);
             if (layoutLimit != limit) layout(limit);
-            var scale:Number = Math.min(1, screen.width / panelWidth, screen.height / panelHeight);
+            var available:Number = below ? Math.max(0, screen.height - caret.bottom) : screen.height;
+            var scale:Number = Math.min(1, screen.width / panelWidth, available / panelHeight);
             if (scaleX != scale) scaleX = scale;
             if (scaleY != scale) scaleY = scale;
             var w:Number = panelWidth * scale, h:Number = panelHeight * scale;
-            var panelY:Number = caret.bottom + 4;
-            if (panelY + h > screen.height && caret.top - 4 >= h) panelY = caret.top - 4 - h;
+            var panelY:Number = caret.bottom + (below ? Math.min(4, available - h) : 4);
+            if (!below && panelY + h > screen.height && caret.top - 4 >= h) panelY = caret.top - 4 - h;
             var nextX:Number = Math.max(0, Math.min(caret.left, screen.width - w));
             var nextY:Number = Math.max(0, Math.min(panelY, screen.height - h));
             if (x != nextX) x = nextX;
@@ -45,6 +47,7 @@ package {
         private function layout(limit:Number):void {
             var resized:Boolean = layoutLimit != limit;
             var oldWidth:Number = panelWidth, oldHeight:Number = panelHeight;
+            if (scrollRect) { scrollRect = null; oldWidth = NaN; resized = true; }
             layoutLimit = limit;
             panelWidth = Math.min(100, limit);
             panelHeight = 3;
@@ -77,6 +80,7 @@ package {
                         text.width = limit - 16;
                     }
                 }
+                if (text.x != 8) text.x = 8;
                 if (text.y != panelHeight) text.y = panelHeight;
                 panelWidth = Math.max(panelWidth, Math.ceil(text.width) + 16);
                 panelHeight += CandidateSkin.rowHeight(text.height);
@@ -84,6 +88,36 @@ package {
             while (numChildren > slot) removeChildAt(numChildren - 1);
             panelHeight += 3;
             paint(oldWidth, oldHeight);
+        }
+
+        // Only the strip below a docked window may remain. Keep the selected word in view.
+        private function layoutStrip(limit:Number):void {
+            var width:Number = 4, height:Number = 1;
+            var first:Number = 0, last:Number = 0;
+            for (var i:int = 0; i < numChildren; ++i) {
+                var text:TextField = getChildAt(i) as TextField;
+                text.wordWrap = false;
+                text.x = width;
+                text.y = -2; // Remove the TextField gutter at the screen edge.
+                width += Math.ceil(text.width) + 4;
+                height = Math.max(height, Math.ceil(text.textHeight));
+                if (selectedIndex >= 0 && i == selectedIndex + (preedit ? 1 : 0)) {
+                    first = text.x - 2;
+                    last = width - 2;
+                }
+            }
+            panelWidth = Math.min(width, limit);
+            panelHeight = height;
+            var offset:Number = Math.max(0, Math.min(first, last - panelWidth));
+            for (i = 0; i < numChildren; ++i) getChildAt(i).x -= offset;
+            scrollRect = new Rectangle(0, 0, panelWidth, height);
+            CandidateSkin.paint(graphics, panelWidth, height, 0, 0);
+            if (last > first) {
+                graphics.lineStyle();
+                graphics.beginFill(0x54513E);
+                graphics.drawRect(first - offset, 1, last - first, height - 2);
+                graphics.endFill();
+            }
         }
 
         private function paint(oldWidth:Number, oldHeight:Number):void {

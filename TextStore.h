@@ -19,6 +19,8 @@ class TextStore final : public ITextStoreACP, public ITfContextOwnerCompositionS
     ULONG refs = 1;
     ITextStoreACPSink* sink = nullptr;
     DWORD mask = 0, lock = 0, pending = 0;
+    unsigned subscription = 0;
+    template<class T> static Com<T> retain(T* p) { p->AddRef(); return Com<T>(p); }
     bool range(LONG first, LONG last) const { return first >= 0 && last >= first && last <= end(); }
     LONG end() const { return static_cast<LONG>(draft.text.size()); }
     bool read() const { return (lock & TS_LF_READ) != 0; }
@@ -39,17 +41,21 @@ public:
         const bool changed = value.text != draft.text;
         const bool selection = value.first != draft.first || value.last != draft.last || value.leading != draft.leading;
         draft = value;
-        if (sink && changed && (mask & TS_AS_TEXT_CHANGE)) {
+        if (!sink || (!changed && !selection)) return;
+        const auto self = retain(this);
+        const auto current = retain(sink);
+        const auto generation = subscription;
+        if (changed && (mask & TS_AS_TEXT_CHANGE)) {
             TS_TEXTCHANGE change{0, oldEnd, end()};
-            sink->OnTextChange(0, &change);
+            current->OnTextChange(0, &change);
         }
-        if (sink && selection && (mask & TS_AS_SEL_CHANGE)) sink->OnSelectionChange();
+        if (selection && generation == subscription && (mask & TS_AS_SEL_CHANGE)) current->OnSelectionChange();
     }
     void layout(const RECT& newCaret, const RECT& newField) {
         if (EqualRect(&caret, &newCaret) && EqualRect(&field, &newField)) return;
         caret = newCaret;
         field = newField;
-        if (sink && (mask & TS_AS_LAYOUT_CHANGE)) sink->OnLayoutChange(TS_LC_CHANGE, 1);
+        if (sink && (mask & TS_AS_LAYOUT_CHANGE)) retain(sink)->OnLayoutChange(TS_LC_CHANGE, 1);
     }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
@@ -71,33 +77,38 @@ public:
         if (FAILED(result)) return result;
         if (!next) return E_NOINTERFACE;
         if (sink && !sameCom(sink, next)) { next->Release(); return CONNECT_E_ADVISELIMIT; }
-        if (sink) sink->Release();
+        auto* previous = sink;
         sink = next;
         mask = flags;
+        if (previous) previous->Release();
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE UnadviseSink(IUnknown* object) override {
         if (!sink || !sameCom(sink, object)) return CONNECT_E_NOCONNECTION;
         auto* current = sink;
         sink = nullptr;
-        mask = 0;
+        mask = pending = 0;
+        ++subscription;
         current->Release();
         return S_OK;
     }
+    bool grantingLock() const { return lock != 0; }
+    void retire() { acceptComposition = false; pending = 0; }
     HRESULT STDMETHODCALLTYPE RequestLock(DWORD flags, HRESULT* result) override {
-        if (!sink || !result) return E_UNEXPECTED;
+        if (!result) return E_INVALIDARG;
+        if (!acceptComposition) { *result = TS_E_NOSERVICE; return TS_E_NOSERVICE; }
+        if (!sink) return E_UNEXPECTED;
         if (lock) {
             if (flags & TS_LF_SYNC) *result = TS_E_SYNCHRONOUS;
             else { pending |= flags & TS_LF_READWRITE; *result = TS_S_ASYNC; }
             return S_OK;
         }
+        const auto self = retain(this);
         auto grant = [this](DWORD kind) {
             lock = kind & TS_LF_READWRITE;
-            auto* current = sink;
-            current->AddRef();
+            const auto current = retain(sink);
             const HRESULT outcome = current->OnLockGranted(lock);
             lock = 0;
-            current->Release();
             return outcome;
         };
         *result = grant(flags);

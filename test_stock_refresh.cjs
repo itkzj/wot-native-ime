@@ -36,7 +36,7 @@ function replay(scene) {
     field.parent = scene==='battle' ? {messageInputField:field} : {};
     env.stage = field.stage = {focus:field,stageWidth:640,stageHeight:2000,scaleX:2,scaleY:2};
     let placements=0;
-    Object.assign(env,{loaderInfo:{applicationDomain:domain},reportedCorrection:true,TextFieldType:{INPUT:'input'},
+    Object.assign(env,{focusedInput:()=>field,placeAtField:()=>-1,loaderInfo:{applicationDomain:domain},reportedCorrection:true,TextFieldType:{INPUT:'input'},
         stageToList:(x,y)=>({x,y}), includesCaret:(b,x,y)=>x>=b.left&&x<=b.right&&y>=b.top&&y<=b.bottom,
         Rectangle:class {constructor(x,y,w,h){Object.assign(this,{left:x,top:y,right:x+w,bottom:y+h});}}});
     env.stock.RepositionWindow=(x,y)=>{ placements++; env.list_mc.x=x; env.list_mc.y=y+5; return false; };
@@ -74,6 +74,50 @@ function replay(scene) {
     assert.equal(wide.wordWrap,false);
     return measured;
 }
+function replayFirstShow(anchorFirst, localCaret=false) {
+    // CN 2.4.2.0 creates a hidden movie. The stock anchor callback queues an ENTER_FRAME;
+    // OnEnterRepositionWindow consumes it once the stock list has been populated.
+    let queued = false, placements = 0, anchor;
+    const env = {stage:{stageWidth:640,scaleX:1},isCandListOpen:false,candListHeight:0,
+        list_mc:{visible:false,numChildren:1,graphics:{},getChildByName:()=>({visible:true,
+            ID:{width:10,height:14,setTextFormat(){}},Value:{text:'你',width:20,height:14,setTextFormat(){}},
+            bkGround_mc:{},RowNumberBackground_mc:{}})},TextFieldAutoSize:{LEFT:'left'},rowFormat:{},
+        CandidateSkin:{rowHeight:n=>n,paint(){}},stock:{RepositionCandWindow(x){queued=true;anchor=x;}}};
+    env.OnEnterRepositionWindow=()=>{if(env.isCandListOpen){queued=false;position(env,anchor,96,0,78,640,400);}};
+    const move=method('RepositionCandWindow',['x','bottom','height']);
+    const request=x=>move(env,x,96,18);
+    const input={numLines:1,scrollH:0,length:1,caretIndex:0,getCharBoundaries:()=>({left:2,right:14,isEmpty:()=>false}),
+        localToGlobal:p=>({x:p.x+105,y:p.y+40}),getBounds:()=>({left:105,right:210,top:40,bottom:60,width:105,height:20})};
+    Object.assign(env,{focusedInput:()=>localCaret?input:null,inputWindow_mc:null,Point:class{constructor(x,y){this.x=x;this.y=y;}},
+        globalToLocal:p=>p,stageToList:(x,y)=>({x,y}),includesCaret:(b,x,y)=>x>=b.left&&x<=b.right&&y>=b.top&&y<=b.bottom});
+    Object.assign(env.stage,{stageHeight:400,scaleY:1});
+    env.stock.RepositionWindow=(x,bottom)=>{env.list_mc.x=x;env.list_mc.y=bottom+5;env.list_mc.visible=true;placements++;return false;};
+    const local=method('placeAtField',[]);
+    env.placeAtField=()=>local(env);
+    let x,writes=0;
+    Object.defineProperty(env.list_mc,'x',{get:()=>x,set:n=>{x=n;writes++;}});
+    if(anchorFirst){request(20);request(40);render(env,0);}else{
+        render(env,0);
+        assert.equal(env.list_mc.visible,localCaret,'rows show immediately when the caret is readable');
+        request(40);
+    }
+    assert.ok(env.list_mc.visible);
+    assert.equal(queued,false);
+    assert.equal(x,localCaret?107:40);
+    request(70);
+    assert.equal(writes,1,'late host coordinates must not move a stationary local caret');
+    if(localCaret){
+        assert.equal(placements,0);assert.equal(queued,false);
+        input.caretIndex=1;request(80);assert.equal(x,119,'follow the actual caret');
+        input.scrollH=7;request(90);assert.equal(queued,true,'scrolled field uses stock scheduling');
+    }
+    env.OnEnterRepositionWindow();assert.equal(x,localCaret?90:70);
+    if(localCaret){
+        request(95);input.scrollH=0;env.OnEnterRepositionWindow();
+        assert.equal(x,119,'recheck the caret before consuming an already queued host anchor');
+    }
+}
+for(const first of [true,false])for(const readable of [true,false])replayFirstShow(first,readable);
 const battle=replay('battle'), lobby=replay('lobby');
 assert.deepEqual(battle,lobby);
 assert.equal(battle.formats,10,'only initialize each of the five pairs of labels');

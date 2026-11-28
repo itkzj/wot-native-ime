@@ -56,13 +56,17 @@ package {
             domain = null;
             app = null;
             getFocus = null;
+            hideCandidates();
             setField(null);
         }
 
         private function bridgeStageChanged(event:Event):void {
             if (event.target !== this) return;
             bridgeDetached = event.type == Event.REMOVED_FROM_STAGE;
-            if (bridgeDetached) setField(null);
+            if (bridgeDetached) {
+                hideCandidates();
+                setField(null);
+            }
         }
 
         private function stockUnsupported(movie:Stage):Boolean {
@@ -199,6 +203,7 @@ package {
                 hideCandidates();
                 return null;
             }
+            CandidateImage.position(movie, screen, caret);
             if (candidatePanel) {
                 if (candidatePanel.parent === movie) candidatePanel.position(screen, caret);
                 else hideCandidates();
@@ -212,19 +217,34 @@ package {
                 normalized(viewport.right, screen.width), normalized(viewport.bottom, screen.height)];
         }
 
-        public function as_candidates(expected:uint, selection:int, labels:Array, preedit:String):void {
-            var movie:Stage = focused();
-            if (!field || generation != expected || !labels || labels.length > 16 || !preedit && labels.length == 0 ||
+        private function platoonAnchor(screen:Rectangle, bounds:Array):Rectangle {
+            if (!screen || !bounds || bounds.length != 4 || battle || bridgeDetached) return null;
+            for each (var n:* in bounds) if (!(n is Number) || !isFinite(n) || n < 0 || n > 10000) return null;
+            if (bounds[2] <= bounds[0] || bounds[3] <= bounds[1]) return null;
+            return new Rectangle(bounds[0] * screen.width / 10000, bounds[1] * screen.height / 10000,
+                (bounds[2] - bounds[0]) * screen.width / 10000, (bounds[3] - bounds[1]) * screen.height / 10000);
+        }
+
+        public function as_candidates(expected:uint, selection:int, labels:Array, preedit:String, bounds:Array=null, image:Array=null):void {
+            var movie:Stage = bounds ? inputStage() : focused();
+            if (!movie || !expected || !bounds && (!field || generation != expected) || !labels || labels.length > 16 || !preedit && labels.length == 0 && !image ||
                 preedit && preedit.length > 8192) {
                 hideCandidates();
                 return;
             }
             var screen:Rectangle = movieViewport(movie);
-            var caret:Rectangle = screen ? visibleCaret(movie, field.getBounds(movie).intersection(screen)) : null;
+            var caret:Rectangle = bounds ? platoonAnchor(screen, bounds) :
+                screen ? visibleCaret(movie, field.getBounds(movie).intersection(screen)) : null;
             if (!caret) {
                 hideCandidates();
                 return;
             }
+            if (image) {
+                if (candidatePanel) hideCandidates();
+                if (CandidateImage.showOn(movie, screen, caret, image)) return;
+                if (!labels.length && !preedit) return;
+            }
+            CandidateImage.clear();
             for each (var label:* in labels) {
                 if (!(label is String) || label.length > 256) { hideCandidates(); return; }
             }
@@ -233,10 +253,11 @@ package {
                 candidatePanel = new CandidatePanel();
                 movie.addChild(candidatePanel);
             }
-            candidatePanel.showPage(labels, selection, preedit, screen, caret);
+            candidatePanel.showPage(labels, selection, preedit, screen, caret, bounds != null);
         }
 
         private function hideCandidates():void {
+            CandidateImage.clear();
             if (candidatePanel && candidatePanel.parent) candidatePanel.parent.removeChild(candidatePanel);
             candidatePanel = null;
         }

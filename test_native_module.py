@@ -5,9 +5,13 @@ import os
 import sys
 
 sys.modules['_ctypes'] = None
-path = os.path.abspath('build/_wot_native_ime.pyd')
+path = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else 'build/_wot_native_ime.pyd')
 ime = imp.load_dynamic('_wot_native_ime', path)
 assert ime.ImeStatus() == 0
+assert ime.ImeProfile() is None
+assert not hasattr(ime, 'ImeProfileNames')
+assert not hasattr(ime, 'ImeProfileKey')
+assert not hasattr(ime, 'ImeMicrosoftPinyin')
 assert ime.ImeBattleEnd() is None
 assert isinstance(ime.ImeBattleBaseline(), bool)
 assert isinstance(ime.ImeBattleHandoff(), basestring)

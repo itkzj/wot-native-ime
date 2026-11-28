@@ -6,6 +6,7 @@
 #include "TextStore.h"
 #include "CandidateList.h"
 #include "BattleFocus.h"
+#include "CandidateImage.h"
 #include <array>
 #include <commctrl.h>
 #include <cstring>
@@ -34,10 +35,12 @@ struct CandidatePage {
     std::wstring preedit;
 };
 
+class CandidateSink;
+
 struct State {
     DWORD thread = 0;
     HWND window = nullptr;
-    enum class Transition { None, Gameplay, Stop } pending = Transition::None;
+    enum class Transition { None, Detach, Gameplay, Stop } pending = Transition::None;
     bool gameplayActive = false;
     HHOOK hook = nullptr;
     Refresh refresh = nullptr;
@@ -45,11 +48,24 @@ struct State {
     ITfThreadMgr* manager = nullptr;
     ITfKeystrokeMgr* keys = nullptr;
     ITfInputProcessorProfileMgr* profiles = nullptr;
+    ITfInputProcessorProfiles* languageProfiles = nullptr;
+    TF_INPUTPROCESSORPROFILE namedProfile{}, boundProfile{};
+    HIMC boundImm = nullptr, ownedImm = nullptr;
+    std::vector<std::wstring> profileNames;
     ITfDocumentMgr* document = nullptr;
     ITfDocumentMgr* previous = nullptr;
     ITfContext* context = nullptr;
     CandidatePage candidates, immCandidates;
-    Com<ITfCandidateListUIElement> hiddenCandidate;
+    CandidateImage image;
+    CandidateSink* uiSink = nullptr;
+    ITfSource* uiSource = nullptr;
+    DWORD uiCookie = TF_INVALID_COOKIE, keyTraceCookie = TF_INVALID_COOKIE;
+    struct Rollover {
+        WPARAM key = 0;
+        std::wstring expectedText;
+        LONG caret = 0;
+        bool released = false, committed = false;
+    } rollover;
     DWORD immListMask = 0;
     bool readingImm = false;
     TextStore* store = nullptr;
@@ -76,34 +92,6 @@ struct Busy {
     ~Busy();
 };
 
-#ifdef TEST_CANDIDATE_UI
-bool activeTsfFlags(DWORD& flags) {
-    ITfThreadMgrEx* managerEx = nullptr;
-    const bool known = s.manager &&
-        SUCCEEDED(s.manager->QueryInterface(__uuidof(ITfThreadMgrEx), reinterpret_cast<void**>(&managerEx))) &&
-        SUCCEEDED(managerEx->GetActiveFlags(&flags));
-    release(managerEx);
-    return known;
-}
-#endif
-
-ITfUIElementMgr* uiManager() {
-    ITfUIElementMgr* ui = nullptr;
-    s.manager->QueryInterface(__uuidof(ITfUIElementMgr), reinterpret_cast<void**>(&ui));
-    return ui;
-}
-
-Com<ITfCandidateListUIElement> ownedCandidate(ITfUIElement* element) {
-    ITfCandidateListUIElement* raw = nullptr;
-    if (element->QueryInterface(candidateListId, reinterpret_cast<void**>(&raw)) != S_OK || !raw)
-        return {};
-    Com<ITfCandidateListUIElement> candidate(raw);
-    ITfDocumentMgr* owner = nullptr;
-    const bool ours = candidate->GetDocumentMgr(&owner) == S_OK && owner && sameCom(owner, s.document);
-    release(owner);
-    return ours ? std::move(candidate) : nullptr;
-}
-
 constexpr unsigned MaxCandidateRows = 16;
 constexpr DWORD MaxCandidateBytes = 64 * 1024;
 
@@ -113,13 +101,14 @@ bool readImmPage(const void* buffer, DWORD bytes, CandidatePage& page) {
     if (bytes < sizeof list) return false;
     std::memcpy(&list, buffer, sizeof list);
     if (list.dwSize > bytes || list.dwSize < sizeof list ||
+        (list.dwStyle == IME_CAND_CODE && list.dwCount == 1) ||
         list.dwCount > (list.dwSize - header) / sizeof(DWORD) ||
         list.dwPageStart >= list.dwCount || !list.dwPageSize) return false;
     const auto* data = static_cast<const unsigned char*>(buffer);
     const auto strings = header + list.dwCount * sizeof(DWORD);
     const DWORD first = list.dwPageStart;
-    const auto rows = std::min({list.dwCount - list.dwPageStart, list.dwPageSize,
-                                static_cast<DWORD>(MaxCandidateRows)});
+    const DWORD rows = std::min(list.dwCount - first, list.dwPageSize);
+    if (rows > MaxCandidateRows) return false;
     page.labels.reserve(rows);
     for (DWORD row = 0; row < rows; ++row) {
         DWORD offset = 0;
@@ -142,23 +131,29 @@ bool readImmPage(const void* buffer, DWORD bytes, CandidatePage& page) {
     return true;
 }
 
-bool readCandidatePage(ITfCandidateListUIElement& list, CandidatePage& page) {
-    UINT count = 0, pageCount = 0, current = 0, first = 0;
-    if (list.GetCount(&count) != S_OK || !count) return false;
-    UINT last = count;
-    if (list.GetPageIndex(nullptr, 0, &pageCount) == S_OK && pageCount > 1) {
-        // ponytail: ignore malformed or oversized page metadata rather than guessing indices.
-        if (pageCount > 1024 || list.GetCurrentPage(&current) != S_OK || current >= pageCount) return false;
-        std::vector<UINT> offsets(pageCount);
-        if (list.GetPageIndex(offsets.data(), pageCount, &pageCount) != S_OK ||
-            pageCount != offsets.size() || offsets.front() != 0) return false;
-        first = offsets[current];
-        if (current + 1 < pageCount) last = offsets[current + 1];
-        if (first >= last || last > count) return false;
-    } else if (count > MaxCandidateRows) {
-        return false;
-    }
-    last = first + std::min(last - first, MaxCandidateRows);
+enum class PageStatus { Ready, Empty, Unavailable, MissingLabel, Invalid };
+
+PageStatus readCandidatePage(ITfCandidateListUIElement& list, CandidatePage& page) {
+    UINT count = 0, pageCount = 0, current = 0;
+    if (list.GetCount(&count) != S_OK) return PageStatus::Unavailable;
+    if (!count) return PageStatus::Empty;
+    const HRESULT sizeResult = list.GetPageIndex(nullptr, 0, &pageCount);
+    if ((sizeResult != S_OK && sizeResult != S_FALSE) || !pageCount || pageCount > 1024 ||
+        list.GetCurrentPage(&current) != S_OK || current >= pageCount) return PageStatus::Invalid;
+    // Metasequoia needs a spare slot. Palm can fill the indices and still return S_FALSE.
+    const UINT missing = UINT_MAX;
+    std::vector<UINT> offsets(pageCount + 1, missing);
+    const UINT expected = pageCount;
+    const HRESULT indexResult = list.GetPageIndex(offsets.data(), expected + 1, &pageCount);
+    if ((indexResult != S_OK && indexResult != S_FALSE) || pageCount != expected)
+        return PageStatus::Invalid;
+    offsets.resize(pageCount);
+    if (offsets.front() != 0 || offsets.back() == missing ||
+        std::adjacent_find(offsets.begin(), offsets.end(), std::greater_equal<UINT>()) != offsets.end())
+        return PageStatus::Invalid;
+    const UINT first = offsets[current], last = current + 1 < pageCount ? offsets[current + 1] : count;
+    // Some TIPs enumerate future page offsets beyond the rows accessible via GetString.
+    if (first >= last || last > count || last - first > MaxCandidateRows) return PageStatus::Invalid;
     UINT selected = 0;
     if (list.GetSelection(&selected) == S_OK && selected >= first && selected < last)
         page.selection = static_cast<int>(selected - first);
@@ -167,44 +162,233 @@ bool readCandidatePage(ITfCandidateListUIElement& list, CandidatePage& page) {
         BSTR text = nullptr;
         const HRESULT result = list.GetString(index, &text);
         const std::unique_ptr<wchar_t, decltype(&SysFreeString)> owned(text, SysFreeString);
-        const UINT length = text ? SysStringLen(text) : 0;
-        if (result != S_OK || !length || length > 256 || std::wmemchr(text, L'\0', length)) return false;
+        // Wrong input can leave a valid page with an unreadable row until the next edit.
+        if (result == E_FAIL) return PageStatus::MissingLabel;
+        if (result != S_OK) return PageStatus::Unavailable;
+        UINT length = text ? SysStringLen(text) : 0;
+        // Bingling counts the terminating NUL in its BSTR length.
+        if (length && text[length - 1] == L'\0') --length;
+        if (!length || length > 256 || std::wmemchr(text, L'\0', length)) return PageStatus::Invalid;
         page.labels.emplace_back(text, length);
     }
-    return true;
+    return PageStatus::Ready;
 }
 
-std::wstring compositionText(ITfContext* context, const TextStore& store) {
-    if (!context || !store.composing) return {};
-    ITfContextComposition* composition = nullptr;
-    if (context->QueryInterface(__uuidof(ITfContextComposition), reinterpret_cast<void**>(&composition)) != S_OK)
-        return {};
-    IEnumITfCompositionView* views = nullptr;
-    const HRESULT enumerated = composition->EnumCompositions(&views);
-    composition->Release();
-    Com<IEnumITfCompositionView> ownedViews(views);
-    if (enumerated != S_OK || !views) return {};
-
-    ITfCompositionView* view = nullptr;
-    ULONG fetched = 0;
-    const HRESULT found = views->Next(1, &view, &fetched);
-    Com<ITfCompositionView> ownedView(view);
-    if (found != S_OK || fetched != 1 || !view) return {};
-    ITfRange* range = nullptr;
-    const HRESULT ranged = view->GetRange(&range);
-    Com<ITfRange> ownedRange(range);
-    if (ranged != S_OK || !range) return {};
-    ITfRangeACP* acp = nullptr;
-    const HRESULT queried = range->QueryInterface(__uuidof(ITfRangeACP), reinterpret_cast<void**>(&acp));
-    Com<ITfRangeACP> ownedAcp(acp);
-    if (queried != S_OK || !acp) return {};
-
-    LONG first = 0, length = 0;
+// TSF already writes the transient text to our own store. Only expose the replacement
+// of the original selection when the surrounding committed text is still intact.
+std::wstring compositionText(const Draft& base, const TextStore& store) {
+    if (!store.composing) return {};
     const auto& text = store.draft.text;
-    if (acp->GetExtent(&first, &length) != S_OK || first < 0 || length <= 0 ||
-        static_cast<size_t>(first) > text.size() || static_cast<size_t>(length) > text.size() - first)
-        return {};
-    return text.substr(first, length);
+    const auto start = static_cast<size_t>(base.first);
+    const auto suffix = base.text.size() - base.last;
+    if (text.size() < start + suffix || text.compare(0, start, base.text, 0, start) ||
+        text.compare(text.size() - suffix, suffix, base.text, base.last, suffix)) return {};
+    return text.substr(start, text.size() - start - suffix);
+}
+
+bool foreground() { return s.window && gameWindow() == s.window; }
+
+bool focusedDocument() {
+    if (!s.manager || !s.document || !s.context || GetFocus() != s.window || !foreground()) return false;
+    ITfDocumentMgr* doc = nullptr;
+    ITfContext* top = nullptr;
+    const bool owns = s.manager->GetFocus(&doc) == S_OK && doc && sameCom(doc, s.document) &&
+                      doc->GetTop(&top) == S_OK && top && sameCom(top, s.context);
+    release(top);
+    release(doc);
+    return owns;
+}
+
+bool sogouWubi() {
+    constexpr GUID processor = {0xe7ea138f, 0x69f8, 0x11d7, {0xa6, 0xea, 0, 6, 0x5b, 0x84, 0x43, 0x10}};
+    constexpr GUID profile = {0xe7ea1390, 0x69f8, 0x11d7, {0xa6, 0xea, 0, 6, 0x5b, 0x84, 0x43, 0x11}};
+    return s.boundProfile.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR && s.boundProfile.langid == 0x0804 &&
+           s.boundProfile.clsid == processor && s.boundProfile.guidProfile == profile;
+}
+
+bool uiLess() {
+    ITfThreadMgrEx* raw = nullptr;
+    if (s.manager->QueryInterface(IID_PPV_ARGS(&raw)) != S_OK || !raw) return false;
+    Com<ITfThreadMgrEx> manager(raw);
+    DWORD flags = 0;
+    return manager->GetActiveFlags(&flags) == S_OK && (flags & TF_TMAE_UIELEMENTENABLEDONLY);
+}
+
+bool modifiedKey() {
+    for (auto key : {VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN})
+        if (GetKeyState(key) < 0) return true;
+    return (GetKeyState(VK_CAPITAL) & 1) != 0;
+}
+
+class CandidateSink final : public ITfUIElementSink, public ITfKeyTraceEventSink {
+    ULONG refs = 1;
+    unsigned revision = 0;
+    enum class Owner { Pending, Overlay, Native, Unconfirmed };
+    struct List { DWORD id; Owner owner; CandidatePage page; };
+    std::vector<List> lists;
+    bool active() const { return s.uiSink == this && s.token && s.document && s.store; }
+    auto find(DWORD id) { return std::find_if(lists.begin(), lists.end(), [id](const List& list) { return list.id == id; }); }
+    Com<ITfCandidateListUIElement> candidate(DWORD id) const {
+        ITfUIElementMgr* manager = nullptr;
+        if (s.manager->QueryInterface(IID_PPV_ARGS(&manager)) != S_OK) return {};
+        Com<ITfUIElementMgr> ui(manager);
+        ITfUIElement* element = nullptr;
+        if (ui->GetUIElement(id, &element) != S_OK || !element) return {};
+        Com<ITfUIElement> owned(element);
+        ITfCandidateListUIElement* raw = nullptr;
+        if (element->QueryInterface(candidateListId, reinterpret_cast<void**>(&raw)) != S_OK || !raw) return {};
+        Com<ITfCandidateListUIElement> list(raw);
+        ITfDocumentMgr* owner = nullptr;
+        auto hr = list->GetDocumentMgr(&owner);
+        // Some TIPs publish the page but leave its document accessor unimplemented.
+        if (hr == E_NOTIMPL && !owner && active() && s.store->composing && foreground()) {
+            hr = s.manager->GetFocus(&owner);
+            if (hr == S_OK && owner) {
+                ITfContext* top = nullptr;
+                hr = owner->GetTop(&top);
+                Com<ITfContext> context(top);
+                if (!top || !sameCom(top, s.context)) hr = E_FAIL;
+            }
+        }
+        Com<ITfDocumentMgr> document(owner);
+        if (hr != S_OK || !owner || !active()) return {};
+        s.document->AddRef();
+        const Com<ITfDocumentMgr> expected(s.document);
+        return sameCom(owner, expected.get()) ? std::move(list) : nullptr;
+    }
+public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (iid == IID_IUnknown || iid == __uuidof(ITfUIElementSink)) *out = static_cast<ITfUIElementSink*>(this);
+        else if (iid == __uuidof(ITfKeyTraceEventSink)) *out = static_cast<ITfKeyTraceEventSink*>(this);
+        else return E_NOINTERFACE;
+        AddRef(); return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnKeyTraceDown(WPARAM key, LPARAM flags) override {
+        if (!active()) return S_OK;
+        s.rollover = {}; // Every subsequent key, including autorepeat, supersedes this transition.
+        if (s.keyTraceCookie == TF_INVALID_COOKIE || key < 'A' || key > 'Z' || (flags & 0x60000000) ||
+            LOWORD(flags) != 1 || !s.store->composing || s.token != s.sample.token ||
+            s.pending != State::Transition::None || modifiedKey()) return S_OK;
+        try {
+            const auto code = compositionText(s.base, *s.store);
+            if (code.size() != 4 || !std::all_of(code.begin(), code.end(), [](wchar_t c) { return c >= L'a' && c <= L'z'; })) return S_OK;
+            const auto prior = page();
+            if (prior.labels.empty() || !focusedDocument()) return S_OK;
+            const auto& first = prior.labels.front();
+            s.rollover.expectedText = s.base.text;
+            s.rollover.expectedText.replace(s.base.first, s.base.last - s.base.first, first);
+            s.rollover.caret = s.base.first + static_cast<LONG>(first.size());
+            s.rollover.key = key;
+        } catch (const std::bad_alloc&) { s.rollover = {}; }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnKeyTraceUp(WPARAM key, LPARAM) override {
+        if (active() && s.rollover.key) {
+            if (key == s.rollover.key) s.rollover.released = true;
+            else s.rollover = {};
+        }
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override { const auto n = --refs; if (!n) delete this; return n; }
+    HRESULT STDMETHODCALLTYPE BeginUIElement(DWORD id, BOOL* show) override {
+        if (!show) return E_POINTER;
+        *show = TRUE; // Windows initializes this output to FALSE, even under ordinary Activate().
+        if (!active()) return S_OK;
+        AddRef();
+        const Com<CandidateSink> self(this);
+        const auto before = ++revision;
+        try {
+            auto list = candidate(id);
+            if (!list) return S_OK;
+            CandidatePage page;
+            const auto status = readCandidatePage(*list, page);
+            if (active() && before == revision && find(id) == lists.end()) {
+                const auto owner = status == PageStatus::Ready ? Owner::Overlay :
+                                   status == PageStatus::Empty ? Owner::Pending : Owner::Native;
+                lists.push_back({id, owner, status == PageStatus::Ready ? std::move(page) : CandidatePage{}});
+                *show = owner == Owner::Native;
+            }
+        } catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE UpdateUIElement(DWORD id) override {
+        if (!active()) return S_OK;
+        const auto current = find(id);
+        if (current == lists.end() || current->owner == Owner::Native || current->owner == Owner::Unconfirmed) return S_OK;
+        AddRef();
+        const Com<CandidateSink> self(this);
+        const auto before = ++revision;
+        current->page = {};
+        try {
+            auto list = candidate(id);
+            CandidatePage next;
+            if (!list || !active() || before != revision) return S_OK;
+            const auto status = readCandidatePage(*list, next);
+            if (!active() || before != revision) return S_OK;
+            if (status == PageStatus::Ready) {
+                current->owner = Owner::Overlay;
+                current->page = std::move(next);
+            } else if (status == PageStatus::Empty) {
+                current->owner = Owner::Pending; // A valid empty update can precede the first filled page.
+            } else if (status == PageStatus::Invalid || current->owner == Owner::Pending) {
+                // Retire this ID before calling into the TIP: Show can synchronously update or end it.
+                current->owner = Owner::Unconfirmed;
+                BOOL shown = FALSE;
+                auto hr = list->IsShown(&shown);
+                if (active() && before == revision && (hr != S_OK || !shown)) {
+                    hr = list->Show(TRUE);
+                    if (hr == S_OK && active() && before == revision) hr = list->IsShown(&shown);
+                }
+                if (hr == S_OK && shown && active() && before == revision) current->owner = Owner::Native;
+            } else if (status == PageStatus::Unavailable) {
+                current->owner = Owner::Pending; // Allow a transient read failure; two failed updates give the UI back.
+            }
+        } catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE EndUIElement(DWORD id) override {
+        ++revision; // Invalidate an in-flight read even if Begin has not yet recorded this ID.
+        const auto current = find(id);
+        if (current != lists.end()) lists.erase(current);
+        return S_OK;
+    }
+    bool hasElements() const { return !lists.empty(); }
+    bool nativePage() const {
+        return std::any_of(lists.begin(), lists.end(), [](const List& list) {
+            return list.owner == Owner::Native || list.owner == Owner::Unconfirmed;
+        });
+    }
+    CandidatePage page() const {
+        const auto ready = std::find_if(lists.rbegin(), lists.rend(), [](const List& list) { return !list.page.labels.empty(); });
+        return ready != lists.rend() ? ready->page : CandidatePage{};
+    }
+};
+
+void subscribeCandidates() {
+    if (s.manager->QueryInterface(IID_PPV_ARGS(&s.uiSource)) != S_OK) return;
+    s.uiSink = new (std::nothrow) CandidateSink;
+    if (!s.uiSink || s.uiSource->AdviseSink(__uuidof(ITfUIElementSink), static_cast<ITfUIElementSink*>(s.uiSink), &s.uiCookie) != S_OK) {
+        s.uiCookie = TF_INVALID_COOKIE;
+        release(s.uiSink);
+        release(s.uiSource);
+    } else if (sogouWubi() && uiLess()) {
+        if (s.uiSource->AdviseSink(__uuidof(ITfKeyTraceEventSink), static_cast<ITfKeyTraceEventSink*>(s.uiSink), &s.keyTraceCookie) != S_OK)
+            s.keyTraceCookie = TF_INVALID_COOKIE;
+    }
+}
+
+void unsubscribeCandidates() {
+    auto* sink = std::exchange(s.uiSink, nullptr); // Late callbacks cannot claim the next session.
+    s.rollover = {};
+    if (s.uiSource && s.keyTraceCookie != TF_INVALID_COOKIE)
+        s.uiSource->UnadviseSink(std::exchange(s.keyTraceCookie, TF_INVALID_COOKIE));
+    if (s.uiSource && s.uiCookie != TF_INVALID_COOKIE)
+        s.uiSource->UnadviseSink(std::exchange(s.uiCookie, TF_INVALID_COOKIE));
+    release(s.uiSource);
+    release(sink);
 }
 
 std::wstring immText(HIMC handle, DWORD kind) {
@@ -217,79 +401,20 @@ std::wstring immText(HIMC handle, DWORD kind) {
     return text;
 }
 
-bool composing() { return s.store ? s.store->composing : s.immComposing; }
-
 void sampleCandidateUI() {
     CandidatePage next;
-    bool nativeVisible = false;
-    if (s.store && s.store->composing) {
-        // Choose the page before hiding it: another visible list can require native UI.
-        Com<ITfCandidateListUIElement> chosen;
-        bool chosenVisible = false, hiddenPresent = false, complete = false;
-        auto* ui = uiManager();
-        IEnumTfUIElements* raw = nullptr;
-        if (ui) ui->EnumUIElements(&raw);
-        release(ui);
-        Com<IEnumTfUIElements> elements(raw);
-        if (elements) {
-            ITfUIElement* element = nullptr;
-            ULONG fetched = 0;
-            HRESULT step;
-            while ((step = elements->Next(1, &element, &fetched)) == S_OK && fetched == 1 && element) {
-                Com<ITfUIElement> owned(element);
-                auto list = ownedCandidate(element);
-                element = nullptr;
-                if (!list) continue;
-                const bool hidden = sameCom(list.get(), s.hiddenCandidate.get());
-                hiddenPresent |= hidden;
-                BOOL visible = FALSE;
-                if (list->IsShown(&visible) != S_OK) {
-                    nativeVisible |= hidden;
-                    continue;
-                }
-                if (!chosen && !nativeVisible) {
-                    CandidatePage page;
-                    if (readCandidatePage(*list, page)) {
-                        next = std::move(page);
-                        chosenVisible = visible;
-                        chosen = std::move(list);
-                        continue;
-                    }
-                }
-                if (visible || hidden) nativeVisible = true;
-            }
-            complete = step == S_FALSE;
-            release(element);
-        }
-        if (s.hiddenCandidate && (nativeVisible || !sameCom(chosen.get(), s.hiddenCandidate.get()))) {
-            if (hiddenPresent || !complete) {
-                nativeVisible = true;
-                if (s.hiddenCandidate->Show(TRUE) == S_OK) s.hiddenCandidate.reset();
-            } else {
-                s.hiddenCandidate.reset(); // EndUIElement already closed it.
-            }
-        }
-        if (chosenVisible && !nativeVisible) {
-            BOOL stillVisible = TRUE;
-            if (chosen->Show(FALSE) == S_OK) {
-                s.hiddenCandidate = std::move(chosen);
-                if (s.hiddenCandidate->IsShown(&stillVisible) != S_OK || stillVisible) {
-                    nativeVisible = true;
-                    if (s.hiddenCandidate->Show(TRUE) == S_OK) s.hiddenCandidate.reset();
-                }
-            } else nativeVisible = true;
-        }
-        if (nativeVisible) next = CandidatePage{};
-    } else s.hiddenCandidate.reset();
-    if (next.labels.empty() && !nativeVisible && s.immListMask && composing())
-        next = s.immCandidates;
-    if (!nativeVisible) {
-        if (s.store) next.preedit = compositionText(s.context, *s.store);
-        else if (s.immComposing) {
+    if (s.store) {
+        if (s.uiSink) next = s.uiSink->page();
+        if (!next.labels.empty() || !s.uiSink || !s.uiSink->nativePage())
+            next.preedit = compositionText(s.base, *s.store);
+    } else if (s.imm) {
+        if (s.immListMask) next = s.immCandidates;
+        if (s.immComposing) {
             const ImmContext imc(s.window);
             next.preedit = immText(imc.handle, GCS_COMPSTR);
         }
     }
+    if (!next.labels.empty()) s.image = {};
     s.candidates = std::move(next);
 }
 
@@ -312,60 +437,43 @@ bool testImmPreview() {
     const bool shown = s.candidates.labels == s.immCandidates.labels;
     s.immComposing = false;
     sampleCandidateUI();
+    const bool withoutComposition = s.candidates.labels == s.immCandidates.labels && s.candidates.preedit.empty();
+    s.immListMask = 0;
+    sampleCandidateUI();
     const bool closed = s.candidates.labels.empty();
     s = State{};
-    return shown && closed;
+    return shown && withoutComposition && closed;
 }
 
-std::wstring testPreedit(ITfThreadMgr* manager, ITfContext* context, TextStore* store) {
-    s.manager = manager;
+std::wstring testPreedit(const Draft& base, TextStore* store) {
+    return compositionText(base, *store);
+}
+
+ITfUIElementMgr* startCandidateTest(HWND window, ITfThreadMgr* manager, ITfDocumentMgr* document,
+                                   ITfContext* context, TextStore* store, ITfUIElementSink*& sink) {
+    s.window = window;
     s.context = context;
-    s.store = store;
-    sampleCandidateUI();
-    auto text = std::move(s.candidates.preedit);
-    const bool preeditOnly = s.candidates.labels.empty();
-    s = State{};
-    return preeditOnly ? std::move(text) : std::wstring{};
-}
-
-bool testCandidateUI(ITfThreadMgr* manager, ITfDocumentMgr* document, TextStore* store,
-                     ITfUIElement* ours, ITfUIElement* foreign, bool& readable) {
     s.manager = manager;
     s.document = document;
     s.store = store;
     s.token = 1;
-    store->composing = true;
-    DWORD flags = 0;
-    auto* ui = uiManager();
-    bool success = ui && activeTsfFlags(flags) && (flags & TF_TMF_UIELEMENTENABLEDONLY);
-    if (success) {
-        BOOL show = FALSE;
-        DWORD foreignId = 0, ownId = 0;
-        const bool foreignStarted = ui->BeginUIElement(foreign, &show, &foreignId) == S_OK;
-        sampleCandidateUI();
-        success = foreignStarted && s.candidates.labels.empty();
-        const bool ownStarted = ui->BeginUIElement(ours, &show, &ownId) == S_OK;
-        sampleCandidateUI();
-        success = success && ownStarted && s.candidates.selection == 1 &&
-                  s.candidates.labels == std::vector<std::wstring>{L"\u6d4b", L"\u8bd5"};
-        BOOL visible = TRUE;
-        success = success && ours->IsShown(&visible) == S_OK && !visible;
-        readable = false;
-        sampleCandidateUI();
-        success = success && s.candidates.labels.empty();
-        if (ownStarted && ui->EndUIElement(ownId) != S_OK) success = false;
-        if (foreignStarted && ui->EndUIElement(foreignId) != S_OK) success = false;
-        sampleCandidateUI();
-        success = success && s.candidates.labels.empty();
-    }
-    release(ui);
-    store->composing = false;
+    subscribeCandidates();
+    ITfUIElementMgr* ui = nullptr;
+    sink = s.uiSink;
+    if (sink) manager->QueryInterface(IID_PPV_ARGS(&ui));
+    return ui;
+}
+
+bool sampledPageIs(const std::vector<std::wstring>& labels, int selection) {
+    sampleCandidateUI();
+    return s.candidates.labels == labels && s.candidates.selection == selection;
+}
+
+void endCandidateTest() {
+    unsubscribeCandidates();
     s = State{};
-    return success;
 }
 #else
-bool foreground() { return s.window && gameWindow() == s.window; }
-
 thread_local BattleFocus battle;
 
 void ImeBattleEnd() { battle.endBattle(); }
@@ -374,27 +482,36 @@ const char* ImeBattleHandoff() { return battle.handoff(!s.busy && !s.thread && s
 
 void clearImmCandidates();
 
+bool grantingLock() { return s.store && s.store->grantingLock(); }
+
+void deferTransition(State::Transition next) {
+    if (next != State::Transition::Detach || s.pending == State::Transition::None) s.pending = next;
+    if (s.store) s.store->retire();
+}
+
 void detach() {
     if (!s.token && !s.store && !s.document) return;
     s.token = 0;
+    if (s.store) s.store->retire();
+    s.image = {};
     s.pendingImm = {};
-    if (s.hiddenCandidate) {
-        auto hidden = std::move(s.hiddenCandidate);
-        if (s.store && s.store->composing) hidden->Show(TRUE);
-    }
+    unsubscribeCandidates();
     s.candidates = CandidatePage{};
     clearImmCandidates();
     ++s.attachment;
     if (s.immComposing) {
         s.immComposing = false;
         if (auto imc = ImmGetContext(s.window)) {
-            ImmNotifyIME(imc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+            if (imc == s.boundImm) ImmNotifyIME(imc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
             ImmReleaseContext(s.window, imc);
         }
     }
+    if (s.ownedImm) {
+        if (ImmContext(s.window).handle == s.ownedImm) ImmAssociateContext(s.window, nullptr);
+        ImmDestroyContext(std::exchange(s.ownedImm, nullptr));
+    }
     s.imm = false;
     if (s.store) {
-        s.store->acceptComposition = false;
         if (s.store->composing && s.context) {
             ITfContextOwnerCompositionServices* service = nullptr;
             if (SUCCEEDED(s.context->QueryInterface(__uuidof(ITfContextOwnerCompositionServices),
@@ -429,27 +546,92 @@ bool attachTsf() {
     auto pluginBase = battle.beforePush(s.window, s.document);
     if (FAILED(s.document->CreateContext(s.client, 0, static_cast<ITextStoreACP*>(s.store), &s.context, &cookie)) ||
         FAILED(s.document->Push(s.context)) || FAILED(s.manager->GetFocus(&s.previous))) return false;
+    subscribeCandidates(); // Optional: a host with an existing exclusive sink keeps its own UI.
     return battle.focusPlugin(s.window, s.manager, s.document, s.previous, std::move(pluginBase));
 }
 
-enum class InputRoute { Stock, Tsf, Imm };
-
-constexpr InputRoute inputRoute(LANGID language, bool tsf, bool imm) {
-    return PRIMARYLANGID(language) != LANG_CHINESE ? InputRoute::Stock :
-           tsf ? InputRoute::Tsf : imm ? InputRoute::Imm : InputRoute::Stock;
+bool sameProfile(const TF_INPUTPROCESSORPROFILE& a, const TF_INPUTPROCESSORPROFILE& b) {
+    return a.dwProfileType == b.dwProfileType && a.langid == b.langid && a.hkl == b.hkl &&
+           a.clsid == b.clsid && a.guidProfile == b.guidProfile;
 }
-static_assert(inputRoute(0x0411, true, false) == InputRoute::Stock &&
-              inputRoute(0x0412, false, true) == InputRoute::Stock &&
-              inputRoute(0x0804, true, false) == InputRoute::Tsf &&
-              inputRoute(0x0404, false, true) == InputRoute::Imm &&
-              inputRoute(0x0804, false, false) == InputRoute::Stock);
 
-InputRoute activeRoute(HKL keyboard) {
+TF_INPUTPROCESSORPROFILE resolveProfile(TF_INPUTPROCESSORPROFILE active, HKL keyboard) {
+    const LANGID language = LOWORD(reinterpret_cast<ULONG_PTR>(keyboard));
+    if (PRIMARYLANGID(language) != LANG_CHINESE) return {};
+    if (active.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR && active.langid == language &&
+        active.clsid != GUID_NULL && active.guidProfile != GUID_NULL &&
+        (!active.hklSubstitute || active.hklSubstitute == keyboard || !ImmIsIME(keyboard))) return active;
+    if (!ImmIsIME(keyboard)) return {};
+    TF_INPUTPROCESSORPROFILE imm{};
+    imm.dwProfileType = TF_PROFILETYPE_KEYBOARDLAYOUT;
+    imm.langid = language;
+    imm.hkl = keyboard;
+    return imm;
+}
+
+TF_INPUTPROCESSORPROFILE activeProfile(HKL keyboard) {
     TF_INPUTPROCESSORPROFILE active{};
-    if (s.profiles && s.profiles->GetActiveProfile(GUID_TFCAT_TIP_KEYBOARD, &active) == S_OK &&
-        active.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR)
-        return inputRoute(active.langid, true, false);
-    return inputRoute(LOWORD(reinterpret_cast<ULONG_PTR>(keyboard)), false, ImmIsIME(keyboard) != FALSE);
+    if (s.profiles && s.profiles->GetActiveProfile(GUID_TFCAT_TIP_KEYBOARD, &active) == S_OK)
+        return resolveProfile(active, keyboard);
+    const LANGID language = LOWORD(reinterpret_cast<ULONG_PTR>(keyboard));
+    if (s.languageProfiles && PRIMARYLANGID(language) == LANG_CHINESE && !ImmIsIME(keyboard)) {
+        IEnumTfLanguageProfiles* enumerator = nullptr;
+        if (s.languageProfiles->EnumLanguageProfiles(language, &enumerator) == S_OK && enumerator) {
+            Com<IEnumTfLanguageProfiles> profiles(enumerator);
+            TF_LANGUAGEPROFILE item{};
+            ULONG count;
+            while (profiles->Next(1, &item, &count) == S_OK) {
+                if (!item.fActive || item.catid != GUID_TFCAT_TIP_KEYBOARD) continue;
+                active = {};
+                active.dwProfileType = TF_PROFILETYPE_INPUTPROCESSOR;
+                active.langid = item.langid;
+                active.clsid = item.clsid;
+                active.guidProfile = item.guidProfile;
+                return resolveProfile(active, keyboard);
+            }
+        }
+    }
+    return resolveProfile({}, keyboard);
+}
+
+// A TIP may share its substitute HKL with unrelated TIPs. Only the exact TIP owns its description.
+const std::vector<std::wstring>* namesForProfile(const TF_INPUTPROCESSORPROFILE& active) {
+    if (!active.dwProfileType) return nullptr;
+    if (sameProfile(s.namedProfile, active)) return &s.profileNames;
+    std::vector<std::wstring> names;
+    if (active.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR) {
+        if (s.languageProfiles) {
+            BSTR text = nullptr;
+            const auto hr = s.languageProfiles->GetLanguageProfileDescription(active.clsid, active.langid, active.guidProfile, &text);
+            const std::unique_ptr<wchar_t, decltype(&SysFreeString)> owned(text, SysFreeString);
+            const UINT length = SysStringLen(text);
+            if (hr == S_OK && length && !std::wmemchr(text, L'\0', length)) names.emplace_back(text, length);
+        }
+    } else {
+        const HKL keyboard = active.hkl;
+        for (auto read : {ImmGetDescriptionW, ImmGetIMEFileNameW}) {
+            const UINT length = read(keyboard, nullptr, 0);
+            if (!length || length > 32767) continue;
+            std::wstring name(length + 1, L'\0');
+            if (read(keyboard, name.data(), length + 1) != length) continue;
+            name.resize(length);
+            if (read == ImmGetIMEFileNameW) name.erase(0, name.find_last_of(L"/\\") + 1);
+            if (!name.empty()) names.push_back(std::move(name));
+        }
+    }
+    s.profileNames = std::move(names);
+    s.namedProfile = active;
+    return &s.profileNames;
+}
+
+bool attachImm() {
+    if ((s.boundImm = ImmContext(s.window).handle)) return true;
+    s.ownedImm = ImmCreateContext();
+    if (!s.ownedImm) return false;
+    const auto previous = ImmAssociateContext(s.window, s.ownedImm);
+    if (previous) ImmAssociateContext(s.window, previous);
+    s.boundImm = ImmContext(s.window).handle;
+    return !previous && s.boundImm == s.ownedImm;
 }
 
 void locate() {
@@ -501,6 +683,8 @@ bool commit(const Draft& after) {
     if (!s.token || !foreground()) return false;
     const auto& before = s.base;
     if (after == before) return true;
+    const auto keyboard = GetKeyboardLayout(0);
+    if (keyboard != s.keyboard || !sameProfile(activeProfile(keyboard), s.boundProfile)) return false;
     if (!valid(after)) return false;
     if (!s.commit(s.token, before.text.c_str(), before.first, before.last, before.leading,
                   after.text.c_str(), after.first, after.last, after.leading)) return false;
@@ -518,6 +702,8 @@ void flushTsf() {
         after.text.size() + removed == old.text.size() &&
         after.text.compare(0, old.first, old.text, 0, old.first) == 0 &&
         after.text.compare(old.first, std::wstring::npos, old.text, old.last, std::wstring::npos) == 0;
+    const bool toppedOut = s.rollover.key && s.store->finishedComposition && after.text != old.text &&
+        after.text == s.rollover.expectedText && after.first == s.rollover.caret && after.last == after.first;
     if (s.store->finishedComposition) clearImmCandidates();
     s.store->finishedComposition = false;
     if (s.store->cancelled || restoredEmpty) {
@@ -525,6 +711,8 @@ void flushTsf() {
         s.store->updateDraft(old);
     } else if (!commit(after)) {
         detach();
+    } else if (toppedOut && s.rollover.key && s.base.text == s.rollover.expectedText) {
+        s.rollover.committed = true;
     }
 }
 
@@ -534,20 +722,20 @@ bool refreshSnapshot() {
     return s.pending == State::Transition::None && s.sample.token && foreground();
 }
 
-void syncAttachment() {
-    const auto keyboard = GetKeyboardLayout(0);
-    const auto route = activeRoute(keyboard);
-    if (route == InputRoute::Stock) { detach(); s.attachFailed = false; return; }
-    const bool imm = route == InputRoute::Imm;
+void syncAttachment(HKL keyboard, const TF_INPUTPROCESSORPROFILE& active) {
+    if (!active.dwProfileType) { detach(); s.attachFailed = false; return; }
+    const bool imm = active.dwProfileType == TF_PROFILETYPE_KEYBOARDLAYOUT;
     const bool draftChanged = s.token == s.sample.token && !(s.base == s.sample.draft);
     if (s.token && (s.token != s.sample.token || s.keyboard != keyboard || s.imm != imm ||
+                    !sameProfile(active, s.boundProfile) || (imm && ImmContext(s.window).handle != s.boundImm) ||
                     (draftChanged && (s.immComposing || (s.store && s.store->composing))))) detach();
     if (!s.token) {
         s.base = s.sample.draft;
         s.keyboard = keyboard;
         s.imm = imm;
         s.token = s.sample.token;
-        if (!imm && !attachTsf()) {
+        s.boundProfile = active;
+        if (!(imm ? attachImm() : attachTsf())) {
             s.attachFailed = true;
             detach();
             return;
@@ -555,10 +743,17 @@ void syncAttachment() {
         s.attachFailed = false;
         if (imm) DefWindowProcW(s.window, WM_IME_SETCONTEXT, TRUE, ISC_SHOWUIALL & ~ISC_SHOWUICOMPOSITIONWINDOW);
     } else if (draftChanged) {
+        s.rollover = {};
+        s.image = {};
         s.base = s.sample.draft;
         if (s.store) s.store->updateDraft(s.base);
     }
     locate();
+}
+
+void syncAttachment() {
+    const auto keyboard = GetKeyboardLayout(0);
+    syncAttachment(keyboard, activeProfile(keyboard));
 }
 
 void sync() {
@@ -577,6 +772,7 @@ void handleKey(MSG& msg) {
     flushTsf();
     sync();
     if (!s.token) return;
+    s.image = {};
     const auto originalKey = msg.wParam;
     const auto key = originalKey == VK_PROCESSKEY ? ImmGetVirtualKey(s.window) : originalKey;
     const bool tracked = key < ImeKeyCount;
@@ -624,12 +820,14 @@ void handleKey(MSG& msg) {
 void handleQueuedIme(MSG& msg);
 
 LRESULT CALLBACK getMessage(int code, WPARAM kind, LPARAM param) {
-    if (code == HC_ACTION && kind == PM_REMOVE && !s.busy) {
+    if (code == HC_ACTION && kind == PM_REMOVE && !s.busy && !grantingLock()) {
         Busy busy;
         auto& message = *reinterpret_cast<MSG*>(param);
         try {
-            handleQueuedIme(message);
-            handleKey(message);
+            if (s.pending == State::Transition::None) {
+                handleQueuedIme(message);
+                handleKey(message);
+            }
         } catch (...) { detach(); }
     }
     return CallNextHookEx(nullptr, code, kind, param);
@@ -641,22 +839,27 @@ void clearImmCandidates() {
 }
 
 DWORD handleImmCandidates(WPARAM notification, DWORD mask) {
+    const ImmContext imc(s.window);
+    if (!imc.handle || imc.handle != s.boundImm) {
+        clearImmCandidates();
+        return mask;
+    }
     if (notification == IMN_CLOSECANDIDATE) {
         const DWORD suppressed = mask & s.immListMask;
         if (suppressed) clearImmCandidates();
         return mask & ~suppressed;
     }
     if (!foreground() || s.readingImm) return mask;
-    // A successful read owns one list until close. Keep unrelated lists on the default path.
+    // Only intercept OPEN while a page can be drawn. A list opened natively keeps its CHANGE/CLOSE.
+    if (!s.immListMask && notification != IMN_OPENCANDIDATE) return mask;
     if (s.immListMask && !(mask & s.immListMask)) return mask;
     struct Reading {
         Reading() { s.readingImm = true; }
         ~Reading() { s.readingImm = false; }
     } reading;
     const auto attachment = s.attachment;
-    const ImmContext imc(s.window);
     const DWORD wanted = s.immListMask ? s.immListMask : mask;
-    for (DWORD index = 0; imc.handle && index < 32; ++index) {
+    for (DWORD index = 0; index < 32; ++index) {
         const DWORD bit = DWORD{1} << index;
         if (!(wanted & bit)) continue;
         const DWORD bytes = ImmGetCandidateListW(imc.handle, index, nullptr, 0);
@@ -666,12 +869,19 @@ DWORD handleImmCandidates(WPARAM notification, DWORD mask) {
             reinterpret_cast<CANDIDATELIST*>(buffer.data()), bytes);
         CandidatePage page;
         if (copied > bytes || !readImmPage(buffer.data(), copied, page)) continue;
-        if (!s.token || s.attachment != attachment || !foreground()) return mask;
+        if (!s.token || s.attachment != attachment || !foreground() ||
+            ImmContext(s.window).handle != imc.handle) return mask;
         s.immCandidates = std::move(page);
         s.immListMask = bit;
         return mask & ~bit;
     }
-    if (s.attachment == attachment) clearImmCandidates();
+    if (s.attachment == attachment) {
+        const DWORD reopen = s.immListMask;
+        clearImmCandidates();
+        // The host never saw OPEN for this list. Deliver it before forwarding CHANGE.
+        if (reopen && notification == IMN_CHANGECANDIDATE)
+            SendMessageW(s.window, WM_IME_NOTIFY, IMN_OPENCANDIDATE, reopen);
+    }
     return mask;
 }
 
@@ -695,7 +905,7 @@ Busy::~Busy() {
             auto pending = std::move(s.pendingImm);
             s.pendingImm = {};
             const auto keyboard = GetKeyboardLayout(0);
-            if (keyboard == s.keyboard && activeRoute(keyboard) == InputRoute::Imm && s.imm &&
+            if (keyboard == s.keyboard && activeProfile(keyboard).dwProfileType == TF_PROFILETYPE_KEYBOARDLAYOUT && s.imm &&
                 pending.attachment == s.attachment && s.token && s.sample.token == s.token &&
                 pending.before == s.base && pending.before == s.sample.draft && foreground()) {
                 auto& next = pending.before;
@@ -710,10 +920,11 @@ Busy::~Busy() {
         } catch (...) { detach(); }
     }
     s.busy = previous;
-    if (!previous) {
+    if (!previous && !grantingLock()) {
         const auto next = std::exchange(s.pending, State::Transition::None);
         if (next == State::Transition::Stop) ImeStop();
         else if (next == State::Transition::Gameplay) ImeGameplay();
+        else if (next == State::Transition::Detach) { Busy busy; detach(); }
     }
 }
 
@@ -725,7 +936,7 @@ DWORD filterCandidateNotification(WPARAM notification, DWORD mask) {
         break;
     default: return mask;
     }
-    if (!s.token || !foreground()) return mask;
+    if (!s.imm || !s.token || !foreground()) return mask;
     try { return handleImmCandidates(notification, mask); }
     catch (...) { clearImmCandidates(); return mask; }
 }
@@ -800,13 +1011,14 @@ void handleQueuedIme(MSG& msg) {
 LRESULT CALLBACK wndProc(HWND window, UINT message, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR) {
     if (message == WM_NCDESTROY) {
         battle.windowDestroyed(window);
-        if (!s.busy) { Busy busy; detach(); }
+        if (s.busy || grantingLock()) deferTransition(State::Transition::Detach);
+        else { Busy busy; detach(); }
         RemoveWindowSubclass(window, wndProc, id);
         s.window = nullptr;
-    } else if (!s.busy && (message == WM_KILLFOCUS || message == WM_INPUTLANGCHANGE)) {
-        Busy busy;
-        detach();
-    } else if (s.token && routedImeMessage(message, w)) {
+    } else if (message == WM_KILLFOCUS || message == WM_INPUTLANGCHANGE) {
+        if (s.busy || grantingLock()) deferTransition(State::Transition::Detach);
+        else { Busy busy; detach(); }
+    } else if (s.token && !grantingLock() && s.pending == State::Transition::None && routedImeMessage(message, w)) {
         const bool nested = s.busy;
         Busy busy;
         try {
@@ -843,6 +1055,7 @@ void stop() {
     if (s.window) RemoveWindowSubclass(s.window, wndProc, SubclassId);
     release(s.keys);
     release(s.profiles);
+    release(s.languageProfiles);
     if (s.activated) s.manager->Deactivate();
     release(s.manager);
     if (s.coInitialized) CoUninitialize();
@@ -870,13 +1083,14 @@ void initialize(HWND window) {
             release(s.manager);
         }
         CoCreateInstance(CLSID_TF_InputProcessorProfiles, nullptr, CLSCTX_INPROC_SERVER,
-                         __uuidof(ITfInputProcessorProfileMgr), reinterpret_cast<void**>(&s.profiles));
+                         IID_PPV_ARGS(&s.languageProfiles));
+        if (s.languageProfiles) s.languageProfiles->QueryInterface(IID_PPV_ARGS(&s.profiles));
     }
 }
 
 bool ImeGameplay() {
-    if (s.busy) {
-        s.pending = State::Transition::Gameplay;
+    if (s.busy || grantingLock()) {
+        deferTransition(State::Transition::Gameplay);
         return false;
     }
     Busy busy;
@@ -887,8 +1101,7 @@ bool ImeGameplay() {
 }
 
 int ImeStart(Refresh refresh, Commit commitCallback) {
-    s.pending = State::Transition::None;
-    if (s.busy) return 0;
+    if (s.busy || grantingLock()) return 0;
     const HWND window = gameWindow();
     if (s.hook && s.window && (!window || window == s.window)) return 1;
     Busy busy;
@@ -908,8 +1121,8 @@ int ImeStart(Refresh refresh, Commit commitCallback) {
 }
 
 void WINAPI ImeStop() {
-    if (s.busy) {
-        s.pending = State::Transition::Stop;
+    if (s.busy || grantingLock()) {
+        deferTransition(State::Transition::Stop);
         return;
     }
     if (!s.thread) { s.gameplayActive = false; return; }
@@ -917,14 +1130,68 @@ void WINAPI ImeStop() {
     stop();
 }
 
+void restoreWubiPage();
+
 void ImeTick() {
-    if (s.busy || !s.hook) return;
+    if (s.busy || grantingLock() || !s.hook) return;
     Busy busy;
+    if (s.pending != State::Transition::None) return;
     try {
         flushTsf();
         sync();
         sampleCandidateUI();
+        restoreWubiPage();
     } catch (...) { detach(); }
+}
+
+bool imageSession() {
+    return s.store && s.token && s.token == s.sample.token && s.pending == State::Transition::None &&
+           s.candidates.labels.empty() && sogouWubi() && s.keyboard == GetKeyboardLayout(0) &&
+           sameProfile(activeProfile(s.keyboard), s.boundProfile) && focusedDocument();
+}
+
+// Deliver a complete key pair directly to the current TIP, without queueing game input.
+bool privateTsfKey(WPARAM key) {
+    const LPARAM down = 1 | (MapVirtualKeyW(static_cast<UINT>(key), MAPVK_VK_TO_VSC) << 16);
+    BOOL wants = FALSE, handled = FALSE;
+    if (s.keys->TestKeyDown(key, down, &wants) != S_OK || !wants ||
+        s.keys->KeyDown(key, down, &handled) != S_OK || !handled) return false;
+    const LPARAM up = down | LPARAM(0xc0000000u);
+    if (s.keys->TestKeyUp(key, up, &wants) == S_OK && wants) s.keys->KeyUp(key, up, &handled);
+    return true;
+}
+
+void restoreWubiPage() {
+    if (!s.rollover.key || !s.rollover.released) return;
+    const auto pending = std::exchange(s.rollover, {});
+    if (!pending.committed || !s.keys || !s.uiSink || s.uiSink->hasElements() || !imageSession() || !uiLess() ||
+        modifiedKey() || s.store->composing || !(s.store->draft == s.base) || s.base.text != pending.expectedText ||
+        s.base.first != pending.caret || s.base.last != pending.caret || sogouCandidatePopup()) return;
+    const auto attachment = s.attachment;
+    if (privateTsfKey(VK_ESCAPE) && s.attachment == attachment && imageSession() && !s.store->composing &&
+        s.store->draft == s.base && privateTsfKey(pending.key)) sampleCandidateUI();
+}
+
+// Q5 onward can have no public page even though the TIP is painting the new candidates.
+[[maybe_unused]] const CandidateImage* candidateImage() {
+    if (s.busy || grantingLock()) return nullptr;
+    Busy busy;
+    RECT size{};
+    HWND window = imageSession() ? sogouCandidatePopup() : nullptr;
+    if (!window || !GetClientRect(window, &size) || !candidateImageSize(size.right, size.bottom)) {
+        s.image = {};
+        return nullptr;
+    }
+    if (window != s.image.source || size.right != s.image.width || size.bottom != s.image.height) {
+        const auto attachment = s.attachment;
+        auto next = printCandidatePopup(window, size.right, size.bottom);
+        // PrintWindow dispatches synchronously and the owner can close or transfer focus inside it.
+        RECT after{};
+        if (s.attachment != attachment || !imageSession() || sogouCandidatePopup() != window ||
+            !GetClientRect(window, &after) || !EqualRect(&after, &size)) next = {};
+        s.image = std::move(next);
+    }
+    return s.image.argb.empty() ? nullptr : &s.image;
 }
 
 int WINAPI ImeStatus() {
@@ -1043,6 +1310,33 @@ PyObject* candidatesPython(PyObject*, PyObject*) {
                          page.preedit.c_str(), static_cast<Py_ssize_t>(page.preedit.size()));
 }
 
+PyObject* imagePython(PyObject*, PyObject*) {
+    try {
+        const auto* image = candidateImage();
+        if (!image || image->argb.empty()) Py_RETURN_NONE;
+        return Py_BuildValue("(iis#)", static_cast<int>(image->width), static_cast<int>(image->height),
+                             reinterpret_cast<const char*>(image->argb.data()), static_cast<Py_ssize_t>(image->argb.size()));
+    } catch (const std::bad_alloc&) { return PyErr_NoMemory(); }
+}
+
+PyObject* profilePython(PyObject*, PyObject*) {
+    if (!s.thread) Py_RETURN_NONE;
+    try {
+        const auto active = activeProfile(GetKeyboardLayout(0));
+        const auto* names = namesForProfile(active);
+        if (!names) Py_RETURN_NONE;
+        PyObject* result = PyTuple_New(names->size());
+        if (!result) return nullptr;
+        for (size_t i = 0; i < names->size(); ++i) {
+            const auto& text = (*names)[i];
+            PyObject* name = PyUnicode_FromUnicode(text.data(), text.size());
+            if (!name) { Py_DECREF(result); return nullptr; }
+            PyTuple_SET_ITEM(result, i, name);
+        }
+        return Py_BuildValue("(sN)", active.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR ? "tsf" : "imm", result);
+    } catch (const std::bad_alloc&) { return PyErr_NoMemory(); }
+}
+
 PyObject* statusPython(PyObject*, PyObject*) { return PyInt_FromLong(ImeStatus()); }
 
 PyObject* battleBaselinePython(PyObject*, PyObject*) { return PyBool_FromLong(ImeBattleBaseline()); }
@@ -1080,7 +1374,9 @@ PyMethodDef methods[] = {
     {"ImeStart", startPython, METH_VARARGS, nullptr},
     {"ImeStop", stopPython, METH_NOARGS, nullptr},
     {"ImeTick", tickPython, METH_NOARGS, nullptr},
+    {"ImeCandidateImage", imagePython, METH_NOARGS, nullptr},
     {"ImeCandidates", candidatesPython, METH_NOARGS, nullptr},
+    {"ImeProfile", profilePython, METH_NOARGS, nullptr},
     {"ImeStatus", statusPython, METH_NOARGS, nullptr},
     {"ImeGameplay", gameplayPython, METH_NOARGS, nullptr},
     {"ImeBattleBaseline", battleBaselinePython, METH_NOARGS, nullptr},

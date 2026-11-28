@@ -85,12 +85,81 @@ package {
                 list_mc.skinHighlight = selectedHeight;
             }
             isCandListOpen = true;
+            if (list_mc.firstAnchorPending && stage && candListHeight > 0) {
+                list_mc.firstAnchorPending = false;
+                OnEnterRepositionWindow();
+            } else if (stage && candListHeight > 0 && (list_mc.visible || !list_mc.initialLayoutDone)) {
+                placeAtField();
+            }
+            if (candListHeight > 0) list_mc.initialLayoutDone = true;
+        }
+
+        private function focusedInput():TextField {
+            var field:TextField = stage.focus as TextField;
+            var domain:ApplicationDomain = loaderInfo.applicationDomain;
+            if (!field && domain.hasDefinition("scaleform.gfx.FocusManager")) {
+                var manager:Object = domain.getDefinition("scaleform.gfx.FocusManager");
+                field = manager.getFocus(0) as TextField;
+            }
+            return field && field.stage === stage && field.type == TextFieldType.INPUT ? field : null;
+        }
+
+        private function placeAtField():int {
+            try {
+                var field:TextField = focusedInput();
+                if (!field || field.numLines != 1 || field.scrollH != 0 || field.displayAsPassword || inputWindow_mc) return -1;
+                var index:int = field.caretIndex;
+                if (index < 0 || index > field.length || stage.scaleX <= 0 || stage.scaleY <= 0) return -1;
+                var localX:Number;
+                if (!field.length) localX = 2 + field.getLineMetrics(0).x;
+                else {
+                    var glyph:Rectangle = field.getCharBoundaries(Math.min(index, field.length - 1));
+                    if (!glyph || glyph.isEmpty()) return -1;
+                    localX = index == field.length ? glyph.right : glyph.left;
+                }
+                var point:Point = globalToLocal(field.localToGlobal(new Point(localX, 2)));
+                var bounds:Rectangle = field.getBounds(this);
+                var start:Point = stageToList(0, 0);
+                var end:Point = stageToList(stage.stageWidth / stage.scaleX, stage.stageHeight / stage.scaleY);
+                if (!includesCaret(bounds, point.x, point.y) || point.x < start.x || point.x > end.x ||
+                    bounds.bottom <= start.y || bounds.top >= end.y || end.x <= start.x || end.y <= start.y) return -1;
+                var x:Number = Math.max(start.x, Math.min(point.x, end.x - list_mc.skinWidth));
+                var below:Number = end.y - bounds.bottom;
+                var above:Boolean = below < candListHeight + 5 && bounds.top - start.y > below;
+                var y:Number = above ? bounds.top - candListHeight - 5 : bounds.bottom + 5;
+                y = Math.max(start.y, Math.min(y, end.y - candListHeight));
+                if (list_mc.x != x) list_mc.x = x;
+                if (list_mc.y != y) list_mc.y = y;
+                if (!list_mc.visible) list_mc.visible = true;
+                return above ? 1 : 0;
+            } catch (error:Error) {
+                // A field can leave the stage before its candidate callback completes.
+            }
+            return -1;
+        }
+
+        override public function RepositionCandWindow(x:Number, bottom:Number, height:Number):void {
+            if (stage && list_mc && list_mc.visible && isCandListOpen && candListHeight > 0 && placeAtField() >= 0) return;
+            super.RepositionCandWindow(x, bottom, height);
+            if (!list_mc || list_mc.visible) return;
+            // The stock handler consumes its queued frame and uses the latest caret and reading window.
+            if (isCandListOpen && candListHeight > 0 && stage) {
+                list_mc.firstAnchorPending = false;
+                OnEnterRepositionWindow();
+            } else {
+                list_mc.firstAnchorPending = true;
+            }
         }
 
         override public function RepositionWindow(x:Number, bottom:Number, readingHeight:Number,
                                                   top:Number, width:Number, height:Number):Boolean {
             if (!stage || !list_mc)
                 return super.RepositionWindow(x, bottom, readingHeight, top, width, height);
+
+            if (candListHeight > 0) {
+                var side:int = placeAtField();
+                if (side >= 0) return side == 1;
+            }
 
             var anchor:Point;
             var upper:Point;
@@ -99,13 +168,8 @@ package {
                 var sx:Number = stage.scaleX;
                 var sy:Number = stage.scaleY;
                 if (sx > 0 && sy > 0 && isFinite(sx) && isFinite(sy)) {
-                    var domain:ApplicationDomain = loaderInfo.applicationDomain;
-                    var field:TextField = stage.focus as TextField;
-                    if (!field && domain.hasDefinition("scaleform.gfx.FocusManager")) {
-                        var manager:Object = domain.getDefinition("scaleform.gfx.FocusManager");
-                        field = manager.getFocus(0) as TextField;
-                    }
-                    if (field && field.stage === stage && field.type == TextFieldType.INPUT) {
+                    var field:TextField = focusedInput();
+                    if (field) {
                         var bounds:Rectangle = field.getBounds(this);
                         // The battle HUD can move the input independently of the host's IME rectangle.
                         // Use the displayed input row for y, keeping the composition's own caret x.
