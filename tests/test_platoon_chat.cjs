@@ -1,4 +1,4 @@
-// Run: node test_platoon_chat.cjs <gui-part2.pkg> <chromium executable>
+// Run: node tests/test_platoon_chat.cjs <gui-part2.pkg> <chromium executable>
 const assert = require('node:assert/strict');
 const {execFileSync} = require('node:child_process');
 const fs = require('node:fs');
@@ -26,7 +26,7 @@ pathlib.Path(sys.argv[2]).write_text(h.split('</script><link')[0]+'</script><bod
 (out/'controls').write_text('e=>({send:'+b.split('e=>({send:',1)[1].split(')),tt=et',1)[0]+')',encoding='utf8')
 (out/'Chat.css').write_bytes(chat.read(CHAT_PATH[:-2]+'css'))
 (out/'classes').write_text('const Me="Chat_base_'+b.split(',Me="Chat_base_',1)[1].split(',He=',1)[0]+';',encoding='utf8')`;
-  execFileSync('python', ['-B','-c',extract,pkg,page,path.join(dir,'component')], {cwd:__dirname});
+  execFileSync('python', ['-B','-c',extract,pkg,page,path.join(dir,'component')], {cwd:path.dirname(__dirname)});
   const controlsSource = fs.readFileSync(path.join(dir,'controls'),'utf8');
   const component = fs.readFileSync(path.join(dir,'component'),'utf8');
   const sheet=fs.readFileSync(path.join(dir,'Chat.css'),'utf8');

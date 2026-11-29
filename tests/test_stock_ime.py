@@ -22,7 +22,7 @@ def verify(stock, patched):
 
 if __name__ == '__main__':
     if len(sys.argv) != 3:
-        sys.exit('Usage: test_stock_ime.py STOCK_IME_SWF PATCHED_IME_SWF')
+        sys.exit('Usage: python -m tests.test_stock_ime STOCK_IME_SWF PATCHED_IME_SWF')
     with io.open(sys.argv[1], 'rb') as stock, io.open(sys.argv[2], 'rb') as patched:
         verify(stock.read(), patched.read())
     print('Verified the original movie, every original DoABC and all non-root symbols')

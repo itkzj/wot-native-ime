@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const source = fs.readFileSync(path.join(__dirname, 'CandidatePanel.as'), 'utf8');
+const source = fs.readFileSync(path.join(__dirname, '..', 'CandidatePanel.as'), 'utf8');
 let fields = 0, writes = 0;
 const rows = [], paints = [];
 class TextField {
@@ -96,7 +96,7 @@ assert.deepEqual(paints.at(-1), [100, 226, 201, 22]);
 console.log(`Docked candidate replay passed: 240 updates, ${stripPaints.length} strip paints, selected word visible at the lower right`);
 
 if (process.argv[2]) {
-    const bridge=fs.readFileSync(path.join(__dirname,'NativeImeBridge.as'),'utf8');
+    const bridge=fs.readFileSync(path.join(__dirname, '..', 'NativeImeBridge.as'),'utf8');
     const body=bridge.split('private function platoonAnchor(')[1].split('):Rectangle {')[1].split('\n        }')[0]
         .replace('for each (var n:* in bounds)','for (const n of bounds)').replace('n is Number',"typeof n === 'number'");
     const anchor=new Function('screen','bounds','Rectangle','battle','bridgeDetached',body);

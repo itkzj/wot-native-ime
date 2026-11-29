@@ -1,7 +1,7 @@
 // Exercise the production callback after the stock SetList has filled and formatted each visible row.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const src = fs.readFileSync(__dirname + '/StockCandidatePosition.as', 'utf8');
+const src = fs.readFileSync(__dirname + '/../StockCandidatePosition.as', 'utf8');
 function method(name, params) {
     const start = src.indexOf('function ' + name + '(');
     if (start < 0) return null;

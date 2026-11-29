@@ -4,7 +4,7 @@ import sys
 import types
 from zipfile import ZipFile
 
-from test_bridge_route import new_fixture
+from .test_bridge_route import new_fixture
 
 
 class Chat(object):

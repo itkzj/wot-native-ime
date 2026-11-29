@@ -1,7 +1,7 @@
 // Replay the stock positioning callback with a battle chat field and a displaced host rectangle.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const source = fs.readFileSync(__dirname + '/StockCandidatePosition.as', 'utf8');
+const source = fs.readFileSync(__dirname + '/../StockCandidatePosition.as', 'utf8');
 function method(name, args) {
     const start = source.indexOf('function ' + name + '(');
     assert.notEqual(start, -1);
