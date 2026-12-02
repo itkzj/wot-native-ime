@@ -7,7 +7,7 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 from patch_platoon import CHAT_PATH, patch_chat
 from wot_native_ime_paths import mods_mount
 
-VERSION = '1.0.9'
+VERSION = '1.0.10'
 
 
 def write_archive(destination, entries, compression):
