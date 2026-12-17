@@ -28,6 +28,7 @@ def read(path):
 if len(sys.argv) != 2:
     sys.exit('usage: python pack.py PATH_TO_GUI_PART3_PKG')
 ROOT = mods_mount(os.path.abspath(os.path.join(os.path.dirname(sys.argv[1]), '..', '..'))) + '/'
+LABEL = '%s(%s)' % (VERSION, ROOT.split('/')[1])
 scripts = []
 with ZipFile(os.path.join(os.path.dirname(sys.argv[1]), 'gui-part2.pkg')) as gui:
     platoon_chat = patch_chat(gui.read(CHAT_PATH))
@@ -36,14 +37,14 @@ for name in ('mod_wot_native_ime', 'wot_native_ime_paths', 'wot_native_ime_plato
     py_compile.compile(name + '.py', output, name + '.py', doraise=True)
     scripts.append(('res/scripts/client/gui/mods/' + name + '.pyc', read(output)))
 loose_movie = 'res_mods/' + ROOT.split('/', 1)[1] + 'gui/flash/ime.swf'
-metadata = '<root><id>wot.native.ime</id><version>%s</version><name>WoT Native IME</name></root>' % VERSION
+metadata = '<root><id>wot.native.ime</id><version>%s</version><name>WoT Native IME</name></root>' % LABEL
 mod = StringIO()
 write_archive(mod, [('meta.xml', metadata),
                     ('res/gui/flash/NativeImeBridge.swf', read('build/NativeImeBridge.swf')),
                     ('res/' + CHAT_PATH, platoon_chat),
                     ('LICENSE', read('LICENSE'))] + scripts, ZIP_STORED)
-output = 'dist/WotNativeIme_V%s.zip' % VERSION
-write_archive(output, [(ROOT + 'wot.native.ime_' + VERSION + '.wotmod', mod.getvalue()),
+output = 'dist/WotNativeIme_V%s.zip' % LABEL
+write_archive(output, [(ROOT + 'wot.native.ime_' + LABEL + '.wotmod', mod.getvalue()),
                        (ROOT + '_wot_native_ime.pyd', read('build/_wot_native_ime.pyd')),
                        (loose_movie, read('build/ime.swf'))], ZIP_DEFLATED)
 print(output)

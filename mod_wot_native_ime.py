@@ -490,7 +490,7 @@ def init():
             _platoon = wot_native_ime_platoon
         except Exception:
             _error('Could not register platoon chat input')
-        print('[WotNativeIme] V1.0.10 mod loaded')
+        print('[WotNativeIme] V1.0.10(2.4.2.2) mod loaded')
     except Exception:
         _error('Could not register native IME')
 
